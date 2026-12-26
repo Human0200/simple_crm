@@ -15,7 +15,7 @@ from ..permissions import (
 from ..ws import manager
 from ..timeline import add_event, add_client_event
 from .. import email_service
-from ..automation import run_status_change_rules
+from ..automation import emit as emit_workflow_event, run_status_change_rules
 from ..unread import (
     attach_unread_to_tasks,
     compute_unread_for_task,
@@ -29,7 +29,7 @@ from ..stages import (
     get_funnel,
     preferred_funnel_for_user,
 )
-from ..task_ops import purge_task
+from ..task_ops import purge_task, resolve_order_for_task
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
@@ -203,6 +203,7 @@ async def create_task(
             )
 
     client = _resolve_client(db, payload.client_id)
+    order = resolve_order_for_task(db, payload.order_id)
 
     stage = None
     if payload.stage_id is not None:
@@ -224,6 +225,10 @@ async def create_task(
         due_date=payload.due_date,
         creator_id=creator_id,
         client_id=client.id if client else None,
+        order_id=order.id if order else None,
+        automation_rule_id=payload.automation_rule_id,
+        amount=payload.amount,
+        version=1,
         stage_id=stage.id,
         status=stage.key,
         assignees=assignees,
@@ -260,6 +265,20 @@ async def create_task(
             detail=task.title,
             meta={"task_id": task.id},
         )
+    emit_workflow_event(
+        db,
+        "task_created",
+        {
+            "task_id": task.id,
+            "order_id": task.order_id,
+            "client_id": task.client_id,
+            "stage_id": stage.id,
+            "funnel_id": stage.funnel_id,
+            "stage_name": stage.name,
+            "title": task.title,
+            "event_key": f"task_created:{task.id}",
+        },
+    )
     db.commit()
     # Автору задача уже «прочитана»
     mark_tabs_read(
@@ -334,6 +353,11 @@ async def update_task(
         )
     if not payload.title.strip():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Название обязательно")
+    if payload.version is not None and payload.version != (task.version or 1):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Задача была изменена другим пользователем (конфликт версий)",
+        )
 
     new_assignees = (
         db.query(models.User).filter(models.User.id.in_(payload.assignee_ids)).all()
@@ -361,6 +385,15 @@ async def update_task(
 
     old_client_id = task.client_id
     new_client = _resolve_client(db, payload.client_id)
+    if "order_id" in payload.model_fields_set:
+        order = resolve_order_for_task(
+            db, payload.order_id, exclude_task_id=task.id
+        )
+        task.order_id = order.id if order else None
+    if "automation_rule_id" in payload.model_fields_set:
+        task.automation_rule_id = payload.automation_rule_id
+    if "amount" in payload.model_fields_set:
+        task.amount = payload.amount
 
     task.title = payload.title.strip()
     task.description = payload.description
@@ -368,6 +401,7 @@ async def update_task(
     task.assignees = new_assignees
     task.observers = new_observers
     task.client_id = new_client.id if new_client else None
+    task.version = (task.version or 1) + 1
     add_event(
         db,
         task.id,
@@ -488,18 +522,32 @@ async def change_status(
             f"Исполнитель не может переводить задачу в стадию «{new_stage.name}»",
         )
 
-    if new_stage.requires_result:
-        last_comment = task.comments[-1] if task.comments else None
-        if not last_comment or not last_comment.is_result:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                f"Чтобы перевести задачу в «{new_stage.name}», отметьте последний комментарий как результат",
+    result_text_input = (payload.result_text or "").strip()
+    if result_text_input:
+        db.add(
+            models.Comment(
+                task_id=task.id,
+                author_id=current_user.id,
+                text=result_text_input,
+                is_result=True,
             )
+        )
+        db.flush()
+
+    if new_stage.requires_result:
+        if not result_text_input:
+            last_comment = task.comments[-1] if task.comments else None
+            if not last_comment or not last_comment.is_result:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    f"Чтобы перевести задачу в «{new_stage.name}», отметьте последний комментарий как результат",
+                )
 
     old_stage = task.stage
     old_key = old_stage.key if old_stage else (task.status or "")
     task.stage_id = new_stage.id
     task.status = new_stage.key
+    task.version = (task.version or 1) + 1
 
     comment = models.Comment(
         task_id=task.id,
@@ -526,6 +574,42 @@ async def change_status(
     )
 
     auto_tasks = run_status_change_rules(db, task, old_stage, new_stage)
+
+    latest_result_text = result_text_input
+    if not latest_result_text:
+        res_comment = (
+            db.query(models.Comment)
+            .filter(
+                models.Comment.task_id == task.id,
+                models.Comment.is_result.is_(True),
+            )
+            .order_by(models.Comment.id.desc())
+            .first()
+        )
+        latest_result_text = (res_comment.text or "").strip() if res_comment else ""
+
+    stage_payload = {
+        "task_id": task.id,
+        "order_id": task.order_id,
+        "client_id": task.client_id,
+        "stage_id": new_stage.id,
+        "from_stage_id": old_stage.id if old_stage else None,
+        "funnel_id": new_stage.funnel_id,
+        "stage_name": new_stage.name,
+        "title": task.title,
+        "task_result": latest_result_text,
+        "event_key": f"stage_changed:{task.id}:{task.version}",
+    }
+    emit_workflow_event(db, "stage_changed", stage_payload)
+    if new_stage.is_final:
+        emit_workflow_event(
+            db,
+            "task_completed",
+            {
+                **stage_payload,
+                "event_key": f"task_completed:{task.id}:{task.version}",
+            },
+        )
     db.commit()
 
     result = _get_visible_task(task_id, db, current_user)

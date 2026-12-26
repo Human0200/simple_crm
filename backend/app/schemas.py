@@ -1,4 +1,5 @@
 from datetime import datetime, date
+from decimal import Decimal
 from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -39,6 +40,7 @@ class UserOut(BaseModel):
     bio: str = ""
     avatar_url: Optional[str] = None
     is_admin: bool = False
+    active: bool = True
     role: UserRole = UserRole.CREATOR
     teams: List[TeamOut] = []
     capabilities: Optional[UserCapabilities] = None
@@ -264,6 +266,18 @@ class ClientBriefOut(BaseModel):
     email: str = ""
     phone: str = ""
     notes: str = ""
+    inn: Optional[str] = None
+    website: str = ""
+    telegram: str = ""
+    max_id: str = ""
+    vk_id: str = ""
+    whatsapp: str = ""
+    kwork: str = ""
+    industry: str = ""
+    specialization: str = ""
+    vk: str = ""
+    telegram_url: str = ""
+    max_url: str = ""
 
 
 class ClientCreate(BaseModel):
@@ -272,6 +286,18 @@ class ClientCreate(BaseModel):
     email: str = ""
     phone: str = ""
     notes: str = ""
+    inn: Optional[str] = None
+    website: str = ""
+    telegram: str = ""
+    max_id: str = ""
+    vk_id: str = ""
+    whatsapp: str = ""
+    kwork: str = ""
+    industry: str = ""
+    specialization: str = ""
+    vk: str = ""
+    telegram_url: str = ""
+    max_url: str = ""
 
 
 class ClientUpdate(BaseModel):
@@ -280,6 +306,18 @@ class ClientUpdate(BaseModel):
     email: str = ""
     phone: str = ""
     notes: str = ""
+    inn: Optional[str] = None
+    website: Optional[str] = None
+    telegram: Optional[str] = None
+    max_id: Optional[str] = None
+    vk_id: Optional[str] = None
+    whatsapp: Optional[str] = None
+    kwork: Optional[str] = None
+    industry: Optional[str] = None
+    specialization: Optional[str] = None
+    vk: Optional[str] = None
+    telegram_url: Optional[str] = None
+    max_url: Optional[str] = None
 
 
 class ClientNoteIn(BaseModel):
@@ -320,6 +358,9 @@ class TaskCreate(BaseModel):
     client_id: Optional[int] = None
     funnel_id: Optional[int] = None
     stage_id: Optional[int] = None
+    order_id: Optional[int] = None
+    automation_rule_id: Optional[int] = None
+    amount: Optional[Decimal] = None
 
 
 class TaskUpdate(BaseModel):
@@ -329,11 +370,16 @@ class TaskUpdate(BaseModel):
     assignee_ids: List[int] = []
     observer_ids: List[int] = []
     client_id: Optional[int] = None
+    order_id: Optional[int] = None
+    automation_rule_id: Optional[int] = None
+    amount: Optional[Decimal] = None
+    version: Optional[int] = None
 
 
 class TaskStatusChange(BaseModel):
     stage_id: Optional[int] = None
     status: Optional[str] = None  # legacy: stage key
+    result_text: Optional[str] = None
 
 
 class UnreadCounts(BaseModel):
@@ -354,6 +400,10 @@ class TaskOut(BaseModel):
     stage_id: Optional[int] = None
     stage: Optional[StageOut] = None
     due_date: Optional[date] = None
+    order_id: Optional[int] = None
+    automation_rule_id: Optional[int] = None
+    amount: Optional[Decimal] = None
+    version: int = 1
     created_at: datetime
     updated_at: datetime
     creator: UserOut
@@ -546,6 +596,8 @@ class AutomationRuleOut(BaseModel):
 class ApiTokenCreate(BaseModel):
     name: str
     actor_user_id: Optional[int] = None
+    scopes: Optional[List[str]] = None
+    expires_at: Optional[datetime] = None
 
 
 class ApiTokenOut(BaseModel):
@@ -555,6 +607,8 @@ class ApiTokenOut(BaseModel):
     name: str
     token_prefix: str
     enabled: bool
+    scopes_json: str = '["read", "write"]'
+    expires_at: Optional[datetime] = None
     created_by_id: int
     actor_user_id: int
     created_at: datetime
@@ -579,6 +633,12 @@ class ExtTaskIn(BaseModel):
     creator_id: Optional[int] = None
     client_id: Optional[int] = None
     stage_id: Optional[int] = None
+    order_id: Optional[int] = None
+    automation_rule_id: Optional[int] = None
+    amount: Optional[Decimal] = None
+
+
+ExtTaskCreate = ExtTaskIn
 
 
 class ExtTaskUpdate(BaseModel):
@@ -589,6 +649,10 @@ class ExtTaskUpdate(BaseModel):
     observer_ids: Optional[List[int]] = None
     client_id: Optional[int] = None
     stage_id: Optional[int] = None
+    order_id: Optional[int] = None
+    automation_rule_id: Optional[int] = None
+    amount: Optional[Decimal] = None
+    version: Optional[int] = None
 
 
 class ExtTaskOut(BaseModel):
@@ -600,6 +664,10 @@ class ExtTaskOut(BaseModel):
     due_date: Optional[date] = None
     creator_id: int
     client_id: Optional[int] = None
+    order_id: Optional[int] = None
+    automation_rule_id: Optional[int] = None
+    amount: Optional[Decimal] = None
+    version: int = 1
     assignee_ids: List[int] = []
     observer_ids: List[int] = []
     created_at: datetime
@@ -612,6 +680,21 @@ class ExtClientIn(BaseModel):
     email: str = ""
     phone: str = ""
     notes: str = ""
+    inn: Optional[str] = None
+    website: str = ""
+    telegram: str = ""
+    max_id: str = ""
+    vk_id: str = ""
+    whatsapp: str = ""
+    kwork: str = ""
+    industry: str = ""
+    specialization: str = ""
+    vk: str = ""
+    telegram_url: str = ""
+    max_url: str = ""
+
+
+ExtClientCreate = ExtClientIn
 
 
 class ExtClientUpdate(BaseModel):
@@ -620,6 +703,18 @@ class ExtClientUpdate(BaseModel):
     email: Optional[str] = None
     phone: Optional[str] = None
     notes: Optional[str] = None
+    inn: Optional[str] = None
+    website: Optional[str] = None
+    telegram: Optional[str] = None
+    max_id: Optional[str] = None
+    vk_id: Optional[str] = None
+    whatsapp: Optional[str] = None
+    kwork: Optional[str] = None
+    industry: Optional[str] = None
+    specialization: Optional[str] = None
+    vk: Optional[str] = None
+    telegram_url: Optional[str] = None
+    max_url: Optional[str] = None
 
 
 class ExtClientOut(BaseModel):
@@ -629,6 +724,18 @@ class ExtClientOut(BaseModel):
     email: str = ""
     phone: str = ""
     notes: str = ""
+    inn: Optional[str] = None
+    website: str = ""
+    telegram: str = ""
+    max_id: str = ""
+    vk_id: str = ""
+    whatsapp: str = ""
+    kwork: str = ""
+    industry: str = ""
+    specialization: str = ""
+    vk: str = ""
+    telegram_url: str = ""
+    max_url: str = ""
     created_at: datetime
     updated_at: datetime
     tasks_count: int = 0

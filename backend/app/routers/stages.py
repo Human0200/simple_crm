@@ -143,5 +143,15 @@ def delete_stage(
             status.HTTP_400_BAD_REQUEST,
             f"На стадии есть задачи ({tasks_count}). Перенесите их перед удалением.",
         )
+    for col in (
+        models.AutomationRule.watch_from_stage_id,
+        models.AutomationRule.watch_to_stage_id,
+        models.AutomationRule.condition_stage_id,
+        models.AutomationRule.target_stage_id,
+        models.AutomationRule.move_from_stage_id,
+    ):
+        db.query(models.AutomationRule).filter(col == stage_id).update(
+            {col: None}, synchronize_session=False
+        )
     db.delete(stage)
     db.commit()

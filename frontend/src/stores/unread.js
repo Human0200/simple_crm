@@ -1,5 +1,6 @@
 import { defineStore } from "pinia";
 import { fetchUnreadSummary, markTaskRead as apiMarkRead } from "../api/tasks";
+import { listConversations } from "../api/channels";
 
 const empty = () => ({
   comments: 0,
@@ -14,6 +15,7 @@ export const useUnreadStore = defineStore("unread", {
     total: 0,
     items: [],
     byTask: {},
+    channelsUnread: 0,
   }),
   getters: {
     forTask: (state) => (taskId) => state.byTask[taskId] || empty(),
@@ -90,6 +92,18 @@ export const useUnreadStore = defineStore("unread", {
       } catch {
         // ignore on login page
       }
+      await this.refreshChannelsUnread();
+    },
+    async refreshChannelsUnread() {
+      try {
+        const conversations = await listConversations();
+        this.channelsUnread = (conversations || []).reduce(
+          (sum, c) => sum + Number(c?.unread || 0),
+          0
+        );
+      } catch {
+        // ignore errors gracefully
+      }
     },
     async markRead(taskId, tabs) {
       const unread = await apiMarkRead(taskId, tabs);
@@ -97,10 +111,18 @@ export const useUnreadStore = defineStore("unread", {
       await this.refresh();
       return unread;
     },
+    async markAllRead() {
+      const ids = (this.items || []).map((item) => item.task_id);
+      if (!ids.length) return;
+      const allTabs = ["comments", "results", "timeline", "email"];
+      await Promise.allSettled(ids.map((id) => apiMarkRead(id, allTabs)));
+      await this.refresh();
+    },
     clear() {
       this.total = 0;
       this.items = [];
       this.byTask = {};
+      this.channelsUnread = 0;
     },
   },
 });

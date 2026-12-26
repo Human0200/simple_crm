@@ -24,6 +24,17 @@
       <p v-if="deleteError" class="error-text">{{ deleteError }}</p>
       <p class="description">{{ task.description || "Без описания" }}</p>
       <p v-if="task.due_date" class="due-date">Срок: {{ formatDueDate(task.due_date) }}</p>
+      <p v-if="hasAmount" class="amount-line">Сумма: <strong>{{ formatAmount(task.amount) }}</strong></p>
+      <p v-if="task.order_id" class="order-line">
+        Заявка:
+        <router-link
+          :to="{ name: 'orders', query: { order: String(task.order_id) } }"
+          class="client-link"
+          @click.stop
+        >
+          Заявка #{{ task.order_id }}
+        </router-link>
+      </p>
       <p v-if="task.client" class="client-line">
         Клиент:
         <router-link :to="{ name: 'clients' }" class="client-link" @click.stop>
@@ -31,6 +42,55 @@
         </router-link>
         <span v-if="task.client.company" class="muted"> · {{ task.client.company }}</span>
       </p>
+
+      <div v-if="canCreateTasks" class="ai-suggest-bar">
+        <button
+          type="button"
+          class="btn secondary ai-suggest-btn"
+          :disabled="aiSuggestLoading"
+          @click="requestAiSuggestions"
+        >
+          {{ aiSuggestLoading ? "ИИ подбирает шаги…" : "ИИ: предложить задачи" }}
+        </button>
+      </div>
+
+      <p v-if="aiSuggestError" class="error-text">{{ aiSuggestError }}</p>
+
+      <div v-if="aiSuggestions.length" class="ai-suggestions-panel">
+        <div class="ai-suggestions-head">
+          <strong>Предложенные задачи (ИИ)</strong>
+          <button type="button" class="toggle-result-btn" @click="dismissAiSuggestions">
+            Скрыть
+          </button>
+        </div>
+        <div
+          v-for="(item, idx) in aiSuggestions"
+          :key="idx"
+          class="ai-suggestion-row"
+        >
+          <div class="ai-suggestion-body">
+            <div class="ai-suggestion-title">
+              <strong>{{ item.title }}</strong>
+              <span v-if="item.due_days" class="muted small"> · срок +{{ item.due_days }} дн.</span>
+            </div>
+            <p v-if="item.description" class="ai-suggestion-desc">{{ item.description }}</p>
+          </div>
+          <button
+            type="button"
+            class="btn ai-create-btn"
+            :disabled="creatingSuggestionIdx === idx || createdSuggestionIdxs.has(idx)"
+            @click="createSuggestedTask(item, idx)"
+          >
+            {{
+              createdSuggestionIdxs.has(idx)
+                ? "Создано ✓"
+                : creatingSuggestionIdx === idx
+                  ? "Создание…"
+                  : "Создать"
+            }}
+          </button>
+        </div>
+      </div>
 
       <div class="people">
         <div class="people-row">
@@ -370,6 +430,7 @@
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import {
   getTask,
+  createTask,
   addComment,
   setCommentResult,
   changeStatus,
@@ -378,6 +439,7 @@ import {
   getEmailStatus,
   listMessageTemplates,
   deleteTask,
+  suggestTasks,
 } from "../api/tasks";
 import { listStages } from "../api/stages";
 import { onTaskEvent } from "../realtime";
@@ -415,6 +477,11 @@ const mailThreadLoading = ref(false);
 const showComposeModal = ref(false);
 const messageTemplates = ref([]);
 const selectedTemplateId = ref("");
+const aiSuggestions = ref([]);
+const aiSuggestLoading = ref(false);
+const aiSuggestError = ref("");
+const creatingSuggestionIdx = ref(null);
+const createdSuggestionIdxs = ref(new Set());
 
 const localStages = ref([]);
 const stages = computed(() => (props.stages?.length ? props.stages : localStages.value));
@@ -432,6 +499,16 @@ const EVENT_LABELS = {
 
 const isCreator = computed(() => task.value && task.value.creator.id === auth.user.id);
 const caps = computed(() => auth.capabilities);
+const canCreateTasks = computed(() =>
+  Boolean(auth.user?.is_admin || caps.value?.can_create)
+);
+const hasAmount = computed(
+  () =>
+    task.value &&
+    task.value.amount !== null &&
+    task.value.amount !== undefined &&
+    task.value.amount !== ""
+);
 const canEdit = computed(() => {
   if (!task.value) return false;
   if (auth.user.is_admin || caps.value.can_edit_any) return true;
@@ -545,6 +622,74 @@ function formatDate(iso) {
 
 function formatDueDate(isoDate) {
   return new Date(isoDate).toLocaleDateString("ru-RU");
+}
+
+function formatAmount(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return String(val);
+  return `${num.toLocaleString("ru-RU")} ₽`;
+}
+
+function computeDueDateFromDays(dueDays) {
+  const days = Number(dueDays);
+  if (!Number.isFinite(days) || days <= 0) return null;
+  const d = new Date();
+  d.setDate(d.getDate() + Math.round(days));
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function dismissAiSuggestions() {
+  aiSuggestions.value = [];
+  aiSuggestError.value = "";
+  createdSuggestionIdxs.value = new Set();
+}
+
+async function requestAiSuggestions() {
+  if (!task.value) return;
+  aiSuggestLoading.value = true;
+  aiSuggestError.value = "";
+  createdSuggestionIdxs.value = new Set();
+  try {
+    const res = await suggestTasks(task.value.id);
+    const list = Array.isArray(res?.tasks) ? res.tasks : [];
+    aiSuggestions.value = list;
+    if (list.length === 0) {
+      aiSuggestError.value = "ИИ не вернул предложений по задачам";
+    }
+  } catch (e) {
+    aiSuggestError.value =
+      e.response?.data?.detail || "Не удалось получить предложения ИИ";
+  } finally {
+    aiSuggestLoading.value = false;
+  }
+}
+
+async function createSuggestedTask(item, idx) {
+  if (!task.value || !item?.title) return;
+  creatingSuggestionIdx.value = idx;
+  aiSuggestError.value = "";
+  try {
+    const payload = {
+      title: item.title,
+      description: item.description || "",
+      client_id: task.value.client?.id ?? null,
+      funnel_id: task.value.stage?.funnel_id ?? null,
+      due_date: computeDueDateFromDays(item.due_days),
+    };
+    await createTask(payload);
+    const next = new Set(createdSuggestionIdxs.value);
+    next.add(idx);
+    createdSuggestionIdxs.value = next;
+    emit("updated", task.value);
+  } catch (e) {
+    aiSuggestError.value =
+      e.response?.data?.detail || "Не удалось создать предложенную задачу";
+  } finally {
+    creatingSuggestionIdx.value = null;
+  }
 }
 
 function splitEmails(raw) {
@@ -680,6 +825,7 @@ watch(
   () => props.taskId,
   () => {
     activeTab.value = "comments";
+    dismissAiSuggestions();
     load();
   }
 );
@@ -1438,6 +1584,72 @@ h2 {
 
 .small {
   font-size: 12px;
+}
+
+.amount-line,
+.order-line {
+  margin: 4px 0;
+  font-size: 13px;
+}
+
+.ai-suggest-bar {
+  margin: 10px 0 6px;
+}
+
+.ai-suggest-btn {
+  font-size: 12px;
+  padding: 6px 12px;
+}
+
+.ai-suggestions-panel {
+  margin: 8px 0 12px;
+  padding: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-suggestions-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+}
+
+.ai-suggestion-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.ai-suggestion-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.ai-suggestion-title {
+  font-size: 13px;
+}
+
+.ai-suggestion-desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
+
+.ai-create-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  flex-shrink: 0;
 }
 
 @media (max-width: 860px) {

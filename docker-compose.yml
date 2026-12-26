@@ -1,16 +1,163 @@
 services:
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --save, "", --appendonly, "no"]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
   backend:
     build: ./backend
+    init: true
+    shm_size: 256mb
     restart: unless-stopped
     environment:
-      DATABASE_URL: sqlite:////data/crm.db
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/crm.db}
       STATIC_DIR: /data/static
-      SECRET_KEY: ${SECRET_KEY:-dev-docker-secret-change-me}
+      SECRET_KEY: ${SECRET_KEY:-dev-docker-secret-change-me-32-chars}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost,http://127.0.0.1:8080}
+      EMBEDDED_WORKERS: "0"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_SESSION: ${TELEGRAM_SESSION:-}
+      MAX_SOCKS_PROXY: ${MAX_SOCKS_PROXY:-}
+      VK_SOCKS_PROXY: ${VK_SOCKS_PROXY:-}
+      KWORK_HTTP_PROXY: ${KWORK_HTTP_PROXY:-}
+      KWORK_OFFER_THROTTLE_SECONDS: ${KWORK_OFFER_THROTTLE_SECONDS:-45}
+      KWORK_OFFER_RETRY_DELAY_SECONDS: ${KWORK_OFFER_RETRY_DELAY_SECONDS:-30}
     volumes:
       - crm_data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
     expose:
       - "8000"
+
+  worker:
+    build: ./backend
+    init: true
+    shm_size: 256mb
+    command: [python, worker.py]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/crm.db}
+      SECRET_KEY: ${SECRET_KEY:-dev-docker-secret-change-me-32-chars}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_SESSION: ${TELEGRAM_SESSION:-}
+      MAX_SOCKS_PROXY: ${MAX_SOCKS_PROXY:-}
+      VK_SOCKS_PROXY: ${VK_SOCKS_PROXY:-}
+      SOURCE_SYNC_INTERVAL_SECONDS: ${SOURCE_SYNC_INTERVAL_SECONDS:-30}
+    volumes:
+      - crm_data:/data
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  offer-worker:
+    build: ./backend
+    init: true
+    shm_size: 256mb
+    command: [python, offer_worker.py]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/crm.db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:-dev-docker-secret-change-me-32-chars}
+      KWORK_OFFER_THROTTLE_SECONDS: ${KWORK_OFFER_THROTTLE_SECONDS:-45}
+      KWORK_OFFER_RETRY_DELAY_SECONDS: ${KWORK_OFFER_RETRY_DELAY_SECONDS:-30}
+      KWORK_HEADLESS: ${KWORK_HEADLESS:-1}
+      KWORK_HTTP_PROXY: ${KWORK_HTTP_PROXY:-}
+    volumes:
+      - crm_data:/data
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  channel-worker:
+    build: ./backend
+    init: true
+    shm_size: 256mb
+    command: [python, channel_worker.py]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/crm.db}
+      SECRET_KEY: ${SECRET_KEY:-dev-docker-secret-change-me-32-chars}
+      CHANNEL_SYNC_INTERVAL_SECONDS: ${CHANNEL_SYNC_INTERVAL_SECONDS:-15}
+      KWORK_HTTP_PROXY: ${KWORK_HTTP_PROXY:-}
+      KWORK_BLOCK_BACKOFF_SECONDS: ${KWORK_BLOCK_BACKOFF_SECONDS:-1800}
+      MAX_SOCKS_PROXY: ${MAX_SOCKS_PROXY:-}
+      VK_SOCKS_PROXY: ${VK_SOCKS_PROXY:-}
+    volumes:
+      - crm_data:/data
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  integration-worker:
+    build: ./backend
+    command: [python, integration_worker.py]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/crm.db}
+      SECRET_KEY: ${SECRET_KEY:-dev-docker-secret-change-me-32-chars}
+      INTEGRATION_SYNC_INTERVAL_SECONDS: ${INTEGRATION_SYNC_INTERVAL_SECONDS:-30}
+    volumes:
+      - crm_data:/data
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  ai-worker:
+    profiles: ["ai"]
+    build: ./backend
+    command: [python, ai_worker.py]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/crm.db}
+      SECRET_KEY: ${SECRET_KEY:-dev-docker-secret-change-me-32-chars}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_AUTO_ANALYZE: "true"
+      AI_BATCH_SIZE: ${AI_BATCH_SIZE:-3}
+      AI_INTERVAL_SECONDS: ${AI_INTERVAL_SECONDS:-300}
+    volumes:
+      - crm_data:/data
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  xray-kwork:
+    profiles: ["proxy"]
+    image: ghcr.io/xtls/xray-core:25.10.15
+    command: [run, -c, /etc/xray/config.json]
+    volumes:
+      - ./.secrets/xray-kwork.json:/etc/xray/config.json:ro
+    restart: unless-stopped
+
+  xray-max:
+    profiles: ["proxy"]
+    image: ghcr.io/xtls/xray-core:25.10.15
+    command: [run, -c, /etc/xray/config.json]
+    volumes:
+      - ./.secrets/xray-max.json:/etc/xray/config.json:ro
+    restart: unless-stopped
 
   frontend:
     build: ./frontend

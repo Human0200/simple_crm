@@ -62,6 +62,8 @@ export function onTaskEvent(callback) {
   return () => listeners.delete(callback);
 }
 
+export const onRealtimeEvent = onTaskEvent;
+
 function playNotificationSound() {
   try {
     bindAudioUnlock();

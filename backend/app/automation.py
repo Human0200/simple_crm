@@ -3,13 +3,15 @@
 import asyncio
 import json
 from datetime import datetime, date, timedelta
-from typing import Optional
+from typing import Any, Optional
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from . import models
 from . import email_service
-from .database import SessionLocal
+from .database import SessionLocal, lock_for_update, utc_now
 from .timeline import add_event, add_client_event, client_last_activity_at
 from .stages import default_stage, get_stage
 
@@ -767,6 +769,10 @@ async def automation_loop(stop_event: asyncio.Event):
             try:
                 run_scheduled_jobs(db)
                 try:
+                    scheduled_cycle(db)
+                except Exception:
+                    db.rollback()
+                try:
                     saved = email_service.fetch_inbound_emails(db)
                     await _notify_inbound_mails(db, saved)
                 except Exception:
@@ -838,3 +844,844 @@ def load_rules(db: Session) -> list[models.AutomationRule]:
         .order_by(models.AutomationRule.id.desc())
         .all()
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Native Event & Schedule WorkflowRule Engine (automation + agent)
+# ---------------------------------------------------------------------------
+
+AUTOMATION_EVENTS: tuple[str, ...] = (
+    "order_received",
+    "order_analyzed",
+    "order_converted",
+    "task_created",
+    "stage_changed",
+    "status_change",
+    "task_completed",
+    "task_inactive",
+    "client_inactive",
+    "company_inactive",
+    "mail_received",
+    "message_received",
+    "schedule",
+)
+
+ACTION_TYPES: tuple[str, ...] = (
+    "convert_order",
+    "create_task",
+    "move_tasks",
+    "send_email",
+)
+
+MOVE_SCOPES: tuple[str, ...] = ("trigger_task", "client_stage", "all_stage")
+SCHEDULE_INTERVALS: tuple[str, ...] = ("daily", "weekly")
+
+TEMPLATE_KEYS: frozenset[str] = frozenset(
+    {
+        "task_title",
+        "task_id",
+        "task_description",
+        "amount",
+        "task_result",
+        "order_title",
+        "order_id",
+        "order_url",
+        "source_title",
+        "source_id",
+        "source_stage",
+        "funnel_name",
+        "client_name",
+        "client_company",
+        "client_id",
+        "client_email",
+        "client_phone",
+        "notes",
+        "mail_subject",
+        "mail_from",
+        "mail_body",
+        "message_body",
+        "date",
+        "rule",
+    }
+)
+
+
+def normalize_workflow_event(event: str) -> str:
+    ev = (event or "").strip()
+    if ev == "status_change":
+        return "stage_changed"
+    if ev == "company_inactive":
+        return "client_inactive"
+    return ev
+
+
+def parse_workflow_data(rule: models.WorkflowRule) -> dict[str, Any]:
+    try:
+        parsed = json.loads(rule.data_json or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def serialize_workflow_rule(rule: models.WorkflowRule) -> dict[str, Any]:
+    data = {k: v for k, v in parse_workflow_data(rule).items() if not k.startswith("_")}
+    return {
+        "id": rule.id,
+        "kind": rule.kind,
+        **data,
+        "last_run_at": rule.last_run_at,
+        "created_at": rule.created_at,
+    }
+
+
+def _workflow_default_creator(db: Session, creator_id: Optional[int]) -> Optional[models.User]:
+    if creator_id is not None:
+        user = db.get(models.User, int(creator_id))
+        if user is not None and user.active:
+            return user
+        return None
+    return (
+        db.query(models.User)
+        .filter(models.User.is_admin.is_(True), models.User.active.is_(True))
+        .order_by(models.User.id.asc())
+        .first()
+    )
+
+
+def _extract_task_result(db: Session, task: Optional[models.Task], payload: dict[str, Any]) -> str:
+    explicit = str(payload.get("task_result") or payload.get("result") or "").strip()
+    if explicit:
+        return explicit
+    if task is None:
+        return ""
+    comment = (
+        db.query(models.Comment)
+        .filter(
+            models.Comment.task_id == task.id,
+            models.Comment.is_result.is_(True),
+        )
+        .order_by(models.Comment.id.desc())
+        .first()
+    )
+    return (comment.text or "").strip() if comment else ""
+
+
+def _workflow_render(template: str, values: dict[str, Any], *, single_line: bool = False) -> str:
+    if not template:
+        return ""
+    try:
+        return email_service.render_safe_template(
+            template, values, allowed_fields=TEMPLATE_KEYS, single_line=single_line
+        )
+    except ValueError:
+        return ""
+
+
+def _workflow_values(
+    db: Session,
+    rule: models.WorkflowRule,
+    data: dict[str, Any],
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    task = db.get(models.Task, int(payload["task_id"])) if payload.get("task_id") else None
+    order = db.get(models.Order, int(payload["order_id"])) if payload.get("order_id") else None
+    if order is None and task is not None and task.order_id:
+        order = db.get(models.Order, task.order_id)
+
+    client_id = payload.get("client_id") or payload.get("company_id")
+    if client_id is None and task is not None:
+        client_id = task.client_id
+    client = db.get(models.Client, int(client_id)) if client_id else None
+
+    stage = None
+    if payload.get("stage_id"):
+        stage = db.get(models.Stage, int(payload["stage_id"]))
+    elif task is not None and task.stage_id:
+        stage = db.get(models.Stage, task.stage_id)
+
+    funnel = db.get(models.Funnel, stage.funnel_id) if stage and stage.funnel_id else None
+    task_result = _extract_task_result(db, task, payload)
+
+    source_title = str(
+        payload.get("title")
+        or (task.title if task else "")
+        or (order.title if order else "")
+        or (payload.get("subject") or "")
+    )
+    source_id = (
+        payload.get("task_id")
+        or payload.get("order_id")
+        or payload.get("source_id")
+        or ""
+    )
+
+    return {
+        "task_title": task.title if task else str(payload.get("task_title") or payload.get("title") or ""),
+        "task_id": str(task.id) if task else str(payload.get("task_id") or ""),
+        "task_description": (task.description or "") if task else "",
+        "amount": str(task.amount) if task and task.amount is not None else str(payload.get("amount") or ""),
+        "task_result": task_result,
+        "order_title": order.title if order else str(payload.get("order_title") or ""),
+        "order_id": str(order.id) if order else str(payload.get("order_id") or ""),
+        "order_url": (order.url or "") if order else str(payload.get("order_url") or ""),
+        "source_title": source_title,
+        "source_id": str(source_id),
+        "source_stage": stage.name if stage else str(payload.get("stage_name") or ""),
+        "funnel_name": funnel.name if funnel else "",
+        "client_name": client.name if client else str(payload.get("client_name") or ""),
+        "client_company": (client.company or "") if client else "",
+        "client_id": str(client.id) if client else "",
+        "client_email": (client.email or "") if client else str(payload.get("client_email") or ""),
+        "client_phone": (client.phone or "") if client else "",
+        "notes": (client.notes or "") if client else "",
+        "mail_subject": str(payload.get("subject") or payload.get("mail_subject") or ""),
+        "mail_from": str(payload.get("from_addr") or payload.get("from_email") or ""),
+        "mail_body": str(payload.get("body") or "")[:2000],
+        "message_body": str(payload.get("body") or payload.get("message_body") or "")[:2000],
+        "date": date.today().isoformat(),
+        "rule": str(data.get("name") or ""),
+    }
+
+
+def _workflow_event_matches(
+    data: dict[str, Any], event: str, payload: dict[str, Any]
+) -> bool:
+    if not data.get("enabled", True):
+        return False
+    rule_event = normalize_workflow_event(str(data.get("event") or ""))
+    if rule_event != event:
+        return False
+
+    if event == "stage_changed":
+        watch_to = data.get("watch_to_stage_id") or data.get("condition_stage_id")
+        watch_from = data.get("watch_from_stage_id")
+        if watch_to is not None and int(watch_to) != payload.get("stage_id"):
+            return False
+        if watch_from is not None and int(watch_from) != payload.get("from_stage_id"):
+            return False
+    elif not data.get("condition_no_stage_task"):
+        stage_ids = [int(x) for x in (data.get("condition_stage_ids") or []) if x is not None]
+        if stage_ids:
+            if payload.get("stage_id") not in stage_ids:
+                return False
+        elif data.get("condition_stage_id") is not None:
+            if int(data["condition_stage_id"]) != payload.get("stage_id"):
+                return False
+
+    cond_client = data.get("condition_client_id")
+    if cond_client is None:
+        cond_client = data.get("condition_company_id")
+    if cond_client is not None:
+        payload_client = payload.get("client_id") or payload.get("company_id")
+        if payload_client is None or int(cond_client) != int(payload_client):
+            return False
+
+    return True
+
+
+def _workflow_conditions_ok(
+    db: Session, data: dict[str, Any], payload: dict[str, Any]
+) -> bool:
+    task = db.get(models.Task, int(payload["task_id"])) if payload.get("task_id") else None
+    order = db.get(models.Order, int(payload["order_id"])) if payload.get("order_id") else None
+    if order is None and task is not None and task.order_id:
+        order = db.get(models.Order, task.order_id)
+
+    client_id = payload.get("client_id") or payload.get("company_id")
+    if client_id is None and task is not None:
+        client_id = task.client_id
+    cond_client = data.get("condition_client_id")
+    if cond_client is None:
+        cond_client = data.get("condition_company_id")
+    if cond_client is not None:
+        if client_id is None or int(client_id) != int(cond_client):
+            return False
+
+    if data.get("condition_source_id") is not None:
+        source_id = payload.get("source_id")
+        if source_id is None and order is not None:
+            source_id = order.source_id
+        if source_id is None or int(source_id) != int(data["condition_source_id"]):
+            return False
+
+    if data.get("minimum_score") is not None:
+        score = payload.get("score")
+        if score is None and order is not None and order.analysis_json:
+            try:
+                parsed = json.loads(order.analysis_json)
+                if isinstance(parsed, dict):
+                    score = parsed.get("score")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                score = None
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            return False
+        if score < int(data["minimum_score"]):
+            return False
+
+    stage_id = payload.get("stage_id") or (task.stage_id if task else None)
+    stage = db.get(models.Stage, int(stage_id)) if stage_id else None
+
+    if data.get("condition_funnel_id") is not None:
+        funnel_id = payload.get("funnel_id") or (stage.funnel_id if stage else None)
+        if funnel_id is None or int(funnel_id) != int(data["condition_funnel_id"]):
+            return False
+
+    if data.get("active_task_only"):
+        if task is None or stage is None or stage.is_final:
+            return False
+
+    if data.get("condition_task_rule_id") is not None:
+        if task is None or task.automation_rule_id != int(data["condition_task_rule_id"]):
+            return False
+
+    if data.get("require_result"):
+        if not _extract_task_result(db, task, payload):
+            return False
+
+    if data.get("condition_no_tasks"):
+        if not client_id:
+            return False
+        if _client_has_any_task(db, int(client_id)):
+            return False
+
+    if data.get("condition_no_stage_task"):
+        cond_stage_id = data.get("condition_stage_id")
+        if not client_id or not cond_stage_id:
+            return False
+        if _client_has_task_on_stage(db, int(client_id), int(cond_stage_id)):
+            return False
+
+    return True
+
+
+def _workflow_convert_order_action(
+    db: Session,
+    rule: models.WorkflowRule,
+    data: dict[str, Any],
+    payload: dict[str, Any],
+    values: dict[str, Any],
+) -> Optional[models.Task]:
+    order_id = payload.get("order_id")
+    if not order_id:
+        return None
+    order = db.get(models.Order, int(order_id))
+    if order is None:
+        return None
+    actor = _workflow_default_creator(db, data.get("creator_id"))
+    if actor is None:
+        return None
+
+    due_date = None
+    if data.get("due_offset_days") is not None:
+        due_date = date.today() + timedelta(days=int(data["due_offset_days"]))
+
+    title_tpl = (data.get("title_template") or "").strip()
+    desc_tpl = data.get("description_template") or ""
+    title = _workflow_render(title_tpl, values).strip()[:500] if title_tpl else None
+    description = _workflow_render(desc_tpl, values)[:50000] if desc_tpl else None
+
+    from .order_ops import convert_order_to_task
+
+    task, created = convert_order_to_task(
+        db,
+        order,
+        actor,
+        funnel_id=data.get("target_funnel_id"),
+        stage_id=data.get("target_stage_id"),
+        client_id=payload.get("client_id") or data.get("condition_client_id"),
+        assignee_ids=[int(x) for x in (data.get("assignee_ids") or [])] or None,
+        observer_ids=[int(x) for x in (data.get("observer_ids") or [])] or None,
+        due_date=due_date,
+        title=title,
+        description=description,
+        automation_rule_id=rule.id,
+    )
+    if created:
+        emit(
+            db,
+            "task_created",
+            {
+                "task_id": task.id,
+                "order_id": order.id,
+                "client_id": task.client_id,
+                "stage_id": task.stage_id,
+                "funnel_id": task.stage.funnel_id if task.stage else None,
+                "title": task.title,
+                "event_key": f"task_created:{task.id}",
+            },
+        )
+    return task
+
+
+def _workflow_create_task_action(
+    db: Session,
+    rule: models.WorkflowRule,
+    data: dict[str, Any],
+    payload: dict[str, Any],
+    values: dict[str, Any],
+) -> Optional[models.Task]:
+    stage_id = data.get("target_stage_id")
+    if stage_id is not None:
+        stage = get_stage(db, int(stage_id))
+    else:
+        stage = default_stage(db, funnel_id=data.get("target_funnel_id"))
+    if stage is None or stage.is_final or stage.requires_result:
+        return None
+
+    actor = _workflow_default_creator(db, data.get("creator_id"))
+    if actor is None:
+        return None
+
+    title_tpl = data.get("title_template") or data.get("name") or ""
+    title = _workflow_render(title_tpl, values).strip()[:500] or str(data.get("name") or "Автозадача")
+    description = _workflow_render(data.get("description_template") or "", values)[:20000]
+
+    source_task = db.get(models.Task, int(payload["task_id"])) if payload.get("task_id") else None
+    if data.get("assign_source_assignees") and source_task is not None:
+        assignees = list(source_task.assignees)
+    else:
+        assignee_ids = [int(x) for x in (data.get("assignee_ids") or [])]
+        assignees = (
+            db.query(models.User).filter(models.User.id.in_(assignee_ids)).all()
+            if assignee_ids
+            else []
+        )
+
+    observer_ids = [int(x) for x in (data.get("observer_ids") or [])]
+    observers = (
+        db.query(models.User).filter(models.User.id.in_(observer_ids)).all()
+        if observer_ids
+        else []
+    )
+
+    due_date = None
+    if data.get("due_offset_days") is not None:
+        due_date = date.today() + timedelta(days=int(data["due_offset_days"]))
+
+    client_id = payload.get("client_id") or payload.get("company_id")
+    if client_id is None and source_task is not None:
+        client_id = source_task.client_id
+    if client_id is None:
+        client_id = data.get("condition_client_id") or data.get("condition_company_id")
+
+    task = models.Task(
+        title=title,
+        description=description,
+        due_date=due_date,
+        creator_id=actor.id,
+        client_id=int(client_id) if client_id is not None else None,
+        stage_id=stage.id,
+        status=stage.key,
+        automation_rule_id=rule.id,
+        version=1,
+        assignees=assignees,
+        observers=observers,
+    )
+    db.add(task)
+    db.flush()
+
+    rule_name = str(data.get("name") or f"WorkflowRule #{rule.id}")
+    add_event(
+        db,
+        task.id,
+        models.TimelineEventType.AUTOMATION,
+        "Задача создана автоматически",
+        actor_id=actor.id,
+        detail=f"Правило «{rule_name}»",
+        meta={"workflow_rule_id": rule.id, "source_task_id": source_task.id if source_task else None},
+        mirror_to_client=False,
+    )
+    add_event(
+        db,
+        task.id,
+        models.TimelineEventType.CREATED,
+        "Задача создана",
+        actor_id=actor.id,
+        detail=title,
+        meta={"via": "workflow", "workflow_rule_id": rule.id},
+        mirror_to_client=bool(client_id),
+    )
+    if client_id is not None:
+        add_client_event(
+            db,
+            int(client_id),
+            models.ClientEventType.AUTOMATION,
+            f"Автозадача: {title}",
+            actor_id=actor.id,
+            detail=f"Правило «{rule_name}»",
+            meta={"workflow_rule_id": rule.id, "task_id": task.id},
+        )
+
+    emit(
+        db,
+        "task_created",
+        {
+            "task_id": task.id,
+            "client_id": task.client_id,
+            "stage_id": task.stage_id,
+            "funnel_id": stage.funnel_id,
+            "title": task.title,
+            "event_key": f"task_created:{task.id}",
+        },
+    )
+    return task
+
+
+def _workflow_move_tasks_action(
+    db: Session,
+    rule: models.WorkflowRule,
+    data: dict[str, Any],
+    payload: dict[str, Any],
+) -> list[models.Task]:
+    to_id = data.get("target_stage_id")
+    if not to_id:
+        return []
+    to_stage = get_stage(db, int(to_id))
+    if to_stage is None:
+        return []
+
+    from_ids = [int(x) for x in (data.get("move_from_stage_ids") or []) if x is not None]
+    if data.get("move_from_stage_id") is not None and int(data["move_from_stage_id"]) not in from_ids:
+        from_ids.append(int(data["move_from_stage_id"]))
+    from_ids = [sid for sid in from_ids if sid != to_stage.id]
+
+    actor = _workflow_default_creator(db, data.get("creator_id"))
+    if actor is None:
+        return []
+
+    scope = str(data.get("move_scope") or "client_stage")
+    query = db.query(models.Task)
+    if from_ids:
+        query = query.filter(models.Task.stage_id.in_(from_ids))
+    else:
+        query = query.filter(models.Task.stage_id != to_stage.id)
+
+    if scope == "trigger_task":
+        task_id = payload.get("task_id")
+        if not task_id:
+            return []
+        query = query.filter(models.Task.id == int(task_id))
+    elif scope == "client_stage":
+        client_id = payload.get("client_id") or payload.get("company_id")
+        if client_id is None and payload.get("task_id"):
+            src = db.get(models.Task, int(payload["task_id"]))
+            client_id = src.client_id if src else None
+        if client_id is None:
+            client_id = data.get("condition_client_id") or data.get("condition_company_id")
+        if client_id is None:
+            return []
+        query = query.filter(models.Task.client_id == int(client_id))
+    # all_stage -> no extra filter
+
+    moved: list[models.Task] = []
+    rule_name = str(data.get("name") or f"WorkflowRule #{rule.id}")
+    for task in query.all():
+        if task.stage_id == to_stage.id:
+            continue
+        old_stage = db.get(models.Stage, task.stage_id) if task.stage_id else None
+        old_key = old_stage.key if old_stage else (task.status or "")
+        old_name = old_stage.name if old_stage else old_key
+
+        task.stage_id = to_stage.id
+        task.status = to_stage.key
+        task.version = (task.version or 1) + 1
+        task.updated_at = utc_now()
+
+        db.add(
+            models.Comment(
+                task_id=task.id,
+                author_id=actor.id,
+                text="",
+                is_status_change=True,
+                from_status=old_key,
+                to_status=to_stage.key,
+            )
+        )
+        add_event(
+            db,
+            task.id,
+            models.TimelineEventType.STATUS_CHANGED,
+            "Стадия изменена автоматически",
+            actor_id=actor.id,
+            detail=f"{old_name} → {to_stage.name}",
+            meta={
+                "via": "workflow",
+                "workflow_rule_id": rule.id,
+                "from_stage_id": old_stage.id if old_stage else None,
+                "to_stage_id": to_stage.id,
+                "from_status": old_key,
+                "to_status": to_stage.key,
+            },
+        )
+        if task.client_id:
+            add_client_event(
+                db,
+                task.client_id,
+                models.ClientEventType.AUTOMATION,
+                f"Задача перемещена: {task.title}",
+                actor_id=actor.id,
+                detail=f"{old_name} → {to_stage.name} · правило «{rule_name}»",
+                meta={"workflow_rule_id": rule.id, "task_id": task.id},
+            )
+        moved.append(task)
+        db.flush()
+
+        stage_payload = {
+            "task_id": task.id,
+            "client_id": task.client_id,
+            "stage_id": to_stage.id,
+            "from_stage_id": old_stage.id if old_stage else None,
+            "funnel_id": to_stage.funnel_id,
+            "stage_name": to_stage.name,
+            "title": task.title,
+            "event_key": f"stage_changed:{task.id}:{task.version}",
+        }
+        emit(db, "stage_changed", stage_payload)
+        if to_stage.is_final:
+            emit(
+                db,
+                "task_completed",
+                {
+                    **stage_payload,
+                    "task_result": _extract_task_result(db, task, {}),
+                    "event_key": f"task_completed:{task.id}:{task.version}",
+                },
+            )
+    return moved
+
+
+def _workflow_send_email_action(
+    db: Session,
+    rule: models.WorkflowRule,
+    data: dict[str, Any],
+    payload: dict[str, Any],
+    values: dict[str, Any],
+) -> bool:
+    to_raw = _workflow_render(
+        data.get("email_to_template") or "{client_email}", values, single_line=True
+    ).strip()
+    subject = (
+        _workflow_render(data.get("title_template") or data.get("name") or "", values, single_line=True).strip()
+        or str(data.get("name") or "Уведомление CRM")
+    )
+    body = _workflow_render(data.get("description_template") or "", values)
+    to_emails = [addr.strip() for addr in to_raw.replace(";", ",").split(",") if addr.strip()]
+    if not to_emails:
+        return False
+
+    settings = email_service.get_settings(db)
+    if settings is None or not email_service.is_configured(settings):
+        return False
+
+    try:
+        message_id = email_service.send_email(
+            settings,
+            to_emails=to_emails,
+            subject=subject,
+            body=body,
+        )
+    except Exception:
+        return False
+
+    task = db.get(models.Task, int(payload["task_id"])) if payload.get("task_id") else None
+    client_id = payload.get("client_id") or payload.get("company_id")
+    if client_id is None and task is not None:
+        client_id = task.client_id
+    actor = _workflow_default_creator(db, data.get("creator_id"))
+    email_service.store_outbound_mail(
+        db,
+        to_emails=to_emails,
+        cc_emails=[],
+        subject=subject,
+        body=body,
+        message_id=message_id,
+        actor_id=actor.id if actor else None,
+        task=task,
+        client_id=int(client_id) if client_id is not None else None,
+    )
+    return True
+
+
+def _execute_workflow_rule(
+    db: Session,
+    rule: models.WorkflowRule,
+    event: str,
+    payload: dict[str, Any],
+) -> None:
+    data = parse_workflow_data(rule)
+    if not _workflow_conditions_ok(db, data, payload):
+        return
+
+    event_key = payload.get("event_key")
+    if event_key:
+        full_key = f"{event}:{event_key}"[:255]
+        try:
+            with db.begin_nested():
+                db.add(models.RuleExecution(rule_id=rule.id, event_key=full_key))
+                db.flush()
+        except IntegrityError:
+            return
+
+    if rule.kind == "agent":
+        job_payload = {**payload, "prompt": data.get("prompt", "")}
+        db.add(
+            models.AgentJob(
+                rule_id=rule.id,
+                event=event,
+                payload_json=json.dumps(job_payload, ensure_ascii=False, default=str),
+                status="pending",
+            )
+        )
+        rule.last_run_at = utc_now()
+        db.flush()
+        return
+
+    values = _workflow_values(db, rule, data, payload)
+    action = str(data.get("action_type") or "create_task")
+    if action == "convert_order":
+        _workflow_convert_order_action(db, rule, data, payload, values)
+    elif action == "move_tasks":
+        _workflow_move_tasks_action(db, rule, data, payload)
+    elif action == "send_email":
+        _workflow_send_email_action(db, rule, data, payload, values)
+    else:
+        _workflow_create_task_action(db, rule, data, payload, values)
+    rule.last_run_at = utc_now()
+    db.flush()
+
+
+def emit(
+    db: Session,
+    event: str,
+    payload: dict[str, Any],
+    *,
+    event_key: Optional[str] = None,
+) -> None:
+    """Emit a CRM workflow event to all matching WorkflowRule rows (automation + agent)."""
+    norm_event = normalize_workflow_event(event)
+    eff_payload = dict(payload or {})
+    if event_key is not None and not eff_payload.get("event_key"):
+        eff_payload["event_key"] = event_key
+
+    depth = int(db.info.get("automation_depth", 0))
+    if depth >= 10:
+        return
+
+    active: set[int] = db.info.setdefault("active_automation_rules", set())
+    rules = list(
+        db.scalars(select(models.WorkflowRule).order_by(models.WorkflowRule.id.asc()))
+    )
+    db.info["automation_depth"] = depth + 1
+    try:
+        for rule in rules:
+            if rule.id in active:
+                continue
+            data = parse_workflow_data(rule)
+            if not _workflow_event_matches(data, norm_event, eff_payload):
+                continue
+            active.add(rule.id)
+            try:
+                _execute_workflow_rule(db, rule, norm_event, eff_payload)
+            finally:
+                active.discard(rule.id)
+    finally:
+        db.info["automation_depth"] = depth
+
+
+def _workflow_schedule_due(
+    rule: models.WorkflowRule, data: dict[str, Any], now: datetime
+) -> bool:
+    interval = data.get("schedule_interval")
+    if rule.kind == "automation" and interval in SCHEDULE_INTERVALS:
+        hhmm = str(data.get("schedule_time") or "09:00")
+        if f"{now.hour:02d}:{now.minute:02d}" != hhmm:
+            return False
+        if interval == "weekly" and now.weekday() != int(data.get("schedule_weekday") or 0):
+            return False
+        marker = now.date().isoformat()
+        return data.get("_schedule_marker") != marker
+
+    minutes = max(1, int(data.get("interval_minutes") or 60))
+    if rule.last_run_at is None:
+        return True
+    return now - rule.last_run_at >= timedelta(minutes=minutes)
+
+
+def scheduled_cycle(db: Session, now: Optional[datetime] = None) -> int:
+    """Evaluate schedule, task_inactive, and client_inactive WorkflowRules."""
+    now = now or utc_now()
+    query = lock_for_update(
+        select(models.WorkflowRule).order_by(models.WorkflowRule.id.asc()),
+        db,
+        skip_locked=True,
+    )
+    rules = list(db.scalars(query))
+    fired = 0
+
+    for rule in rules:
+        data = parse_workflow_data(rule)
+        if not data.get("enabled", True):
+            continue
+        ev = normalize_workflow_event(str(data.get("event") or ""))
+
+        if ev == "task_inactive":
+            days = max(1, int(data.get("inactivity_days") or 7))
+            threshold = now - timedelta(days=days)
+            tasks = list(
+                db.scalars(
+                    select(models.Task)
+                    .join(models.Stage, models.Task.stage_id == models.Stage.id)
+                    .where(models.Stage.is_final.is_(False))
+                )
+            )
+            for task in tasks:
+                last_upd = task.updated_at or task.created_at or now
+                if last_upd > threshold:
+                    continue
+                payload = {
+                    "task_id": task.id,
+                    "client_id": task.client_id,
+                    "stage_id": task.stage_id,
+                    "funnel_id": task.stage.funnel_id if task.stage else None,
+                    "title": task.title,
+                    "event_key": f"task_inactive:{task.id}:{last_upd.isoformat()}",
+                }
+                if _workflow_event_matches(data, "task_inactive", payload):
+                    _execute_workflow_rule(db, rule, "task_inactive", payload)
+                    fired += 1
+            continue
+
+        if ev == "client_inactive":
+            days = max(1, int(data.get("inactivity_days") or 7))
+            threshold = now - timedelta(days=days)
+            clients = list(db.scalars(select(models.Client)))
+            for client in clients:
+                last_act = client_last_activity_at(db, client)
+                if last_act > threshold:
+                    continue
+                payload = {
+                    "client_id": client.id,
+                    "client_name": client.name,
+                    "title": client.name,
+                    "event_key": f"client_inactive:{client.id}:{last_act.isoformat()}",
+                }
+                if _workflow_event_matches(data, "client_inactive", payload):
+                    _execute_workflow_rule(db, rule, "client_inactive", payload)
+                    fired += 1
+            continue
+
+        if ev == "schedule":
+            if _workflow_schedule_due(rule, data, now):
+                _execute_workflow_rule(
+                    db,
+                    rule,
+                    "schedule",
+                    {"event_key": f"schedule:{rule.id}:{now.strftime('%Y-%m-%dT%H:%M')}"},
+                )
+                if rule.kind == "automation" and data.get("schedule_interval") in SCHEDULE_INTERVALS:
+                    data["_schedule_marker"] = now.date().isoformat()
+                    rule.data_json = json.dumps(data, ensure_ascii=False)
+                fired += 1
+
+    db.commit()
+    return fired

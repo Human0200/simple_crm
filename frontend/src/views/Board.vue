@@ -3,9 +3,17 @@
     <header>
       <h1>Simple CRM</h1>
       <div class="header-right">
+        <router-link to="/orders" class="btn secondary">Заявки</router-link>
+        <router-link to="/channels" class="btn secondary nav-badge-link">
+          Диалоги
+          <span v-if="unreadStore.channelsUnread > 0" class="nav-unread-badge">
+            {{ unreadStore.channelsUnread > 99 ? "99+" : unreadStore.channelsUnread }}
+          </span>
+        </router-link>
         <router-link to="/clients" class="btn secondary">Клиенты</router-link>
         <router-link to="/calendar" class="btn secondary">Календарь</router-link>
-        <router-link v-if="auth.user.is_admin" to="/admin" class="btn secondary">Админ</router-link>
+        <router-link v-if="auth.user?.is_admin" to="/integrations" class="btn secondary">Интеграции</router-link>
+        <router-link v-if="auth.user?.is_admin" to="/admin" class="btn secondary">Админ</router-link>
         <router-link to="/profile" class="profile-link">
           <Avatar :user="auth.user" :size="32" />
           <span class="whoami">{{ auth.user.full_name }}</span>
@@ -433,6 +441,29 @@ h1 {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.nav-badge-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
+.nav-unread-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
 }
 
 .profile-link {

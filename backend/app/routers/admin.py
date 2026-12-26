@@ -5,7 +5,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session, joinedload
 
 from .. import models, schemas
-from ..auth import get_current_admin, hash_password, generate_api_token, hash_api_token
+from ..auth import (
+    get_current_admin,
+    hash_password,
+    generate_api_token,
+    hash_api_token,
+    normalize_utc_naive,
+)
 from ..database import get_db
 from .. import email_service
 from ..automation import load_rules, rule_to_dict
@@ -169,6 +175,53 @@ def delete_user(
             status.HTTP_400_BAD_REQUEST,
             "Нельзя удалить: у пользователя есть комментарии в задачах",
         )
+    has_rules = (
+        db.query(models.AutomationRule)
+        .filter(models.AutomationRule.creator_id == user_id)
+        .first()
+    )
+    if has_rules:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Нельзя удалить: пользователь используется в правилах автоматизации",
+        )
+
+    from sqlalchemy import or_
+
+    token_ids = [
+        r[0]
+        for r in db.query(models.ApiToken.id)
+        .filter(
+            or_(
+                models.ApiToken.created_by_id == user_id,
+                models.ApiToken.actor_user_id == user_id,
+            )
+        )
+        .all()
+    ]
+    if token_ids:
+        db.query(models.AgentJob).filter(
+            models.AgentJob.leased_by.in_(token_ids)
+        ).update({models.AgentJob.leased_by: None}, synchronize_session=False)
+        db.query(models.ApiToken).filter(
+            models.ApiToken.id.in_(token_ids)
+        ).delete(synchronize_session=False)
+
+    db.query(models.TaskReadState).filter(
+        models.TaskReadState.user_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(models.ChannelConversationRead).filter(
+        models.ChannelConversationRead.user_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(models.TimelineEvent).filter(
+        models.TimelineEvent.actor_id == user_id
+    ).update({models.TimelineEvent.actor_id: None}, synchronize_session=False)
+    db.query(models.ClientTimelineEvent).filter(
+        models.ClientTimelineEvent.actor_id == user_id
+    ).update({models.ClientTimelineEvent.actor_id: None}, synchronize_session=False)
+    db.query(models.MailMessage).filter(
+        models.MailMessage.actor_id == user_id
+    ).update({models.MailMessage.actor_id: None}, synchronize_session=False)
 
     user.teams = []
     user.assigned_tasks = []
@@ -214,6 +267,16 @@ def delete_team(
     team = db.query(models.Team).filter(models.Team.id == team_id).first()
     if team is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Команда не найдена")
+    team.members = []
+    db.query(models.FunnelPermission).filter(
+        models.FunnelPermission.team_id == team_id
+    ).delete(synchronize_session=False)
+    db.query(models.Funnel).filter(models.Funnel.team_id == team_id).update(
+        {models.Funnel.team_id: None}, synchronize_session=False
+    )
+    db.query(models.Client).filter(models.Client.owner_team_id == team_id).update(
+        {models.Client.owner_team_id: None}, synchronize_session=False
+    )
     db.delete(team)
     db.commit()
 
@@ -729,6 +792,11 @@ def create_api_token(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Пользователь-актор не найден")
 
     raw = generate_api_token()
+    scopes_json = (
+        json.dumps(payload.scopes, ensure_ascii=False)
+        if payload.scopes is not None
+        else '["read", "write"]'
+    )
     token = models.ApiToken(
         name=name,
         token_prefix=raw[:12],
@@ -736,6 +804,8 @@ def create_api_token(
         created_by_id=admin.id,
         actor_user_id=actor.id,
         enabled=True,
+        scopes_json=scopes_json,
+        expires_at=normalize_utc_naive(payload.expires_at),
     )
     db.add(token)
     db.commit()
@@ -770,6 +840,9 @@ def delete_api_token(
     token = db.query(models.ApiToken).filter(models.ApiToken.id == token_id).first()
     if token is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Токен не найден")
+    db.query(models.AgentJob).filter(
+        models.AgentJob.leased_by == token_id
+    ).update({models.AgentJob.leased_by: None}, synchronize_session=False)
     db.delete(token)
     db.commit()
 

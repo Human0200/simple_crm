@@ -12,11 +12,12 @@ from sqlalchemy import (
     Enum,
     Table,
     Boolean,
+    Numeric,
     UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 
-from .database import Base
+from .database import Base, utc_now
 
 
 class UserRole(str, enum.Enum):
@@ -62,6 +63,8 @@ class TimelineEventType(str, enum.Enum):
     EMAIL_RECEIVED = "email_received"
     AUTOMATION = "automation"
     CLIENT_LINKED = "client_linked"
+    MESSAGE_RECEIVED = "message_received"
+    MESSAGE_SENT = "message_sent"
 
 
 class ClientEventType(str, enum.Enum):
@@ -73,6 +76,9 @@ class ClientEventType(str, enum.Enum):
     EMAIL_SENT = "email_sent"
     EMAIL_RECEIVED = "email_received"
     AUTOMATION = "automation"
+    MESSAGE_RECEIVED = "message_received"
+    MESSAGE_SENT = "message_sent"
+    ORDER_CONVERTED = "order_converted"
 
 
 class MailDirection(str, enum.Enum):
@@ -121,6 +127,7 @@ class User(Base):
     bio = Column(Text, default="")
     avatar_url = Column(String, nullable=True)
     is_admin = Column(Boolean, default=False, nullable=False)
+    active = Column(Boolean, default=True, nullable=False)
     role = Column(Enum(UserRole), default=UserRole.CREATOR, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -259,6 +266,18 @@ class Client(Base):
     email = Column(String, default="")
     phone = Column(String, default="")
     notes = Column(Text, default="")
+    inn = Column(String(12), nullable=True, index=True)
+    website = Column(Text, default="", server_default="", nullable=False)
+    telegram = Column(String, default="", server_default="", nullable=False)
+    max_id = Column(String, default="", server_default="", nullable=False)
+    vk_id = Column(String, default="", server_default="", nullable=False)
+    whatsapp = Column(String, default="", server_default="", nullable=False)
+    kwork = Column(String, default="", server_default="", nullable=False)
+    industry = Column(String, default="", server_default="", nullable=False)
+    specialization = Column(String, default="", server_default="", nullable=False)
+    vk = Column(String, default="", server_default="", nullable=False)
+    telegram_url = Column(String, default="", server_default="", nullable=False)
+    max_url = Column(String, default="", server_default="", nullable=False)
     # команда-владелец: видит клиента «своя»; другие — только при доступе к воронке с задачей
     owner_team_id = Column(Integer, ForeignKey("teams.id"), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -302,6 +321,12 @@ class Task(Base):
     due_date = Column(Date, nullable=True)
     creator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     client_id = Column(Integer, ForeignKey("clients.id"), nullable=True, index=True)
+    order_id = Column(
+        Integer, ForeignKey("orders.id"), nullable=True, unique=True, index=True
+    )
+    automation_rule_id = Column(Integer, nullable=True, index=True)
+    amount = Column(Numeric(14, 2), nullable=True)
+    version = Column(Integer, default=1, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -309,6 +334,7 @@ class Task(Base):
         "User", back_populates="created_tasks", foreign_keys=[creator_id]
     )
     client = relationship("Client", back_populates="tasks")
+    order = relationship("Order", back_populates="task", foreign_keys=[order_id])
     stage = relationship("Stage", back_populates="tasks")
     assignees = relationship(
         "User", secondary=task_assignees, back_populates="assigned_tasks"
@@ -531,9 +557,265 @@ class ApiToken(Base):
     # действия от имени этого пользователя
     actor_user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     enabled = Column(Boolean, default=True, nullable=False)
+    scopes_json = Column(Text, default='["read", "write"]', nullable=False)
+    expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     last_used_at = Column(DateTime, nullable=True)
     revoked_at = Column(DateTime, nullable=True)
 
     created_by = relationship("User", foreign_keys=[created_by_id])
     actor_user = relationship("User", foreign_keys=[actor_user_id])
+
+
+class IntegrationSettings(Base):
+    """Настройки интеграций (id=2 AI, id=3 Kwork auto_offer, id=4 SQL offer throttle)."""
+
+    __tablename__ = "integration_settings"
+
+    id = Column(Integer, primary_key=True)
+    data_json = Column(Text, default="{}", nullable=False)
+
+
+class Source(Base):
+    """Источники входящих заявок (rss, telegram, max, kwork)."""
+
+    __tablename__ = "sources"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(200), nullable=False)
+    kind = Column(String(40), default="rss", nullable=False)
+    url = Column(Text, nullable=False)
+    enabled = Column(Boolean, default=True, nullable=False)
+    include_keywords = Column(Text, default="", nullable=False)
+    exclude_keywords = Column(Text, default="", nullable=False)
+    max_offers = Column(Integer, default=8, nullable=False)
+    sync_interval_seconds = Column(Integer, default=90, nullable=False)
+    last_synced_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    orders = relationship("Order", back_populates="source")
+
+
+class Order(Base):
+    """Входящая заявка с бирж / RSS / каналов (конвертируется напрямую в Task)."""
+
+    __tablename__ = "orders"
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_id = Column(Integer, ForeignKey("sources.id"), nullable=True, index=True)
+    title = Column(String(500), nullable=False)
+    description = Column(Text, default="", nullable=False)
+    url = Column(Text, default="", nullable=False)
+    fingerprint = Column(String(64), unique=True, index=True, nullable=False)
+    analysis_json = Column(Text, nullable=True)
+    analysis_attempts = Column(Integer, default=0, nullable=False)
+    analysis_error = Column(Text, nullable=True)
+    analysis_attempted_at = Column(DateTime, nullable=True)
+    offer_sent_at = Column(DateTime, nullable=True)
+    offer_price = Column(Integer, nullable=True)
+    offer_days = Column(Integer, nullable=True)
+    rejected_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now, index=True)
+
+    source = relationship("Source", back_populates="orders")
+    task = relationship(
+        "Task",
+        uselist=False,
+        back_populates="order",
+        foreign_keys="Task.order_id",
+    )
+    offer_jobs = relationship(
+        "OfferJob", back_populates="order", cascade="all, delete-orphan"
+    )
+
+
+class OfferJob(Base):
+    """Очередь отправки откликов на Kwork."""
+
+    __tablename__ = "offer_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id"), nullable=False, index=True)
+    status = Column(String(32), default="queued", nullable=False, index=True)
+    attempts = Column(Integer, default=0, nullable=False)
+    max_attempts = Column(Integer, default=5, nullable=False)
+    text = Column(Text, nullable=False)
+    price = Column(Integer, nullable=False)
+    days = Column(Integer, default=3, nullable=False)
+    use_max_price = Column(Boolean, default=False, nullable=False)
+    last_error = Column(Text, default="", nullable=False)
+    result = Column(Text, default="", nullable=False)
+    next_attempt_at = Column(DateTime, default=utc_now, nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    order = relationship("Order", back_populates="offer_jobs")
+
+
+class ChannelConnection(Base):
+    """Подключения аккаунтов мессенджеров и бирж (Telegram, MAX, VK, Kwork)."""
+
+    __tablename__ = "channel_connections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    provider = Column(String(40), nullable=False, index=True)
+    label = Column(String(200), default="", nullable=False)
+    enabled = Column(Boolean, default=True, nullable=False)
+    status = Column(String(40), default="needs_login", nullable=False)
+    identity = Column(String(255), default="", nullable=False)
+    credentials = Column(Text, nullable=True)
+    source_id = Column(Integer, ForeignKey("sources.id"), nullable=True)
+    cursor = Column(Text, nullable=True)
+    last_sync_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+
+    source = relationship("Source")
+    conversations = relationship(
+        "ChannelConversation",
+        back_populates="connection",
+        cascade="all, delete-orphan",
+    )
+
+
+class ChannelConversation(Base):
+    """Омниканальный диалог, привязанный напрямую к Client и/или Task."""
+
+    __tablename__ = "channel_conversations"
+    __table_args__ = (
+        UniqueConstraint(
+            "connection_id", "external_id", name="uq_channel_conversation_ext"
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    connection_id = Column(
+        Integer, ForeignKey("channel_connections.id"), nullable=False, index=True
+    )
+    external_id = Column(String(255), nullable=False)
+    title = Column(String(500), default="", nullable=False)
+    client_id = Column(Integer, ForeignKey("clients.id"), nullable=True, index=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True, index=True)
+    presence_json = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=utc_now, index=True)
+    last_read_at = Column(DateTime, nullable=True)
+
+    connection = relationship("ChannelConnection", back_populates="conversations")
+    client = relationship("Client")
+    task = relationship("Task")
+    messages = relationship(
+        "ChannelMessage",
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+    )
+    reads = relationship(
+        "ChannelConversationRead",
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+    )
+
+
+class ChannelMessage(Base):
+    """Сообщение в омниканальном диалоге."""
+
+    __tablename__ = "channel_messages"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "external_id", name="uq_channel_msg_ext"),
+        UniqueConstraint(
+            "conversation_id", "client_key", name="uq_channel_msg_client_key"
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(
+        Integer, ForeignKey("channel_conversations.id"), nullable=False, index=True
+    )
+    external_id = Column(String(255), nullable=True)
+    client_key = Column(String(120), nullable=True)
+    body = Column(Text, default="", nullable=False)
+    direction = Column(String(10), default="in", nullable=False)
+    status = Column(String(30), default="received", nullable=False)
+    sent_at = Column(DateTime, default=utc_now, index=True)
+    error = Column(Text, nullable=True)
+
+    conversation = relationship("ChannelConversation", back_populates="messages")
+
+
+class ChannelConversationRead(Base):
+    """Персональное состояние прочтения диалога пользователем."""
+
+    __tablename__ = "channel_conversation_reads"
+
+    conversation_id = Column(
+        Integer,
+        ForeignKey("channel_conversations.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    last_message_id = Column(Integer, default=0, nullable=False)
+    read_at = Column(DateTime, default=utc_now, nullable=False)
+
+    conversation = relationship("ChannelConversation", back_populates="reads")
+    user = relationship("User")
+
+
+class WorkflowRule(Base):
+    """Правила событийной автоматизации и внешних ИИ-агентов."""
+
+    __tablename__ = "workflow_rules"
+
+    id = Column(Integer, primary_key=True, index=True)
+    kind = Column(String(30), default="automation", nullable=False, index=True)
+    data_json = Column(Text, default="{}", nullable=False)
+    last_run_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+
+    executions = relationship(
+        "RuleExecution", back_populates="rule", cascade="all, delete-orphan"
+    )
+    agent_jobs = relationship("AgentJob", back_populates="rule")
+
+
+class RuleExecution(Base):
+    """Дедупликация срабатываний WorkflowRule по ключу события."""
+
+    __tablename__ = "automation_executions"
+    __table_args__ = (
+        UniqueConstraint("rule_id", "event_key", name="uq_rule_execution_event"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    rule_id = Column(
+        Integer, ForeignKey("workflow_rules.id"), nullable=False, index=True
+    )
+    event_key = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+
+    rule = relationship("WorkflowRule", back_populates="executions")
+
+
+class AgentJob(Base):
+    """Задачи pull-очереди для внешних агентов."""
+
+    __tablename__ = "agent_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rule_id = Column(
+        Integer, ForeignKey("workflow_rules.id"), nullable=True, index=True
+    )
+    event = Column(String(80), nullable=False)
+    payload_json = Column(Text, default="{}", nullable=False)
+    status = Column(String(30), default="pending", nullable=False, index=True)
+    lease_token = Column(String(128), nullable=True)
+    leased_by = Column(Integer, ForeignKey("api_tokens.id"), nullable=True)
+    lease_until = Column(DateTime, nullable=True)
+    result_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False, index=True)
+
+    rule = relationship("WorkflowRule", back_populates="agent_jobs")
+    leased_by_token = relationship("ApiToken")

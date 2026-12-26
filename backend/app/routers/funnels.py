@@ -167,6 +167,16 @@ def delete_funnel(
                 status.HTTP_400_BAD_REQUEST,
                 f"В воронке есть задачи ({tasks_count}). Перенесите их перед удалением.",
             )
+        for col in (
+            models.AutomationRule.watch_from_stage_id,
+            models.AutomationRule.watch_to_stage_id,
+            models.AutomationRule.condition_stage_id,
+            models.AutomationRule.target_stage_id,
+            models.AutomationRule.move_from_stage_id,
+        ):
+            db.query(models.AutomationRule).filter(col.in_(stage_ids)).update(
+                {col: None}, synchronize_session=False
+            )
 
     was_default = funnel.is_default
     db.delete(funnel)

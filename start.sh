@@ -29,7 +29,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-(cd "$BACKEND_DIR" && source venv/bin/activate && exec uvicorn app.main:app --port 8000) &
+(cd "$BACKEND_DIR" && source venv/bin/activate && EMBEDDED_WORKERS="${EMBEDDED_WORKERS:-1}" exec uvicorn app.main:app --port 8000) &
 BACKEND_PID=$!
 
 (cd "$FRONTEND_DIR" && exec ./node_modules/.bin/vite --port 5173) &

@@ -2,11 +2,22 @@
   <div v-if="auth.isAuthenticated" class="bell-wrap" ref="root">
     <button type="button" class="bell-btn" @click="toggle" aria-label="Уведомления">
       <span class="bell-icon">🔔</span>
-      <span v-if="unread.total > 0" class="badge">{{ unread.total > 99 ? "99+" : unread.total }}</span>
+      <span v-if="badgeCount > 0" class="badge">{{ badgeCount > 99 ? "99+" : badgeCount }}</span>
     </button>
 
     <div v-if="open" class="dropdown">
-      <div class="dropdown-head">Непрочитанные</div>
+      <div class="dropdown-head">
+        <span>Непрочитанные</span>
+        <button
+          v-if="unread.items.length > 0"
+          type="button"
+          class="mark-all-btn"
+          :disabled="markingAll"
+          @click="markAll"
+        >
+          {{ markingAll ? "..." : "Прочитать все" }}
+        </button>
+      </div>
       <button
         v-for="item in unread.items"
         :key="item.task_id"
@@ -28,7 +39,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, watch } from "vue";
+import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useAuthStore } from "../stores/auth";
 import { useUnreadStore } from "../stores/unread";
@@ -38,11 +49,76 @@ const auth = useAuthStore();
 const unread = useUnreadStore();
 const router = useRouter();
 const open = ref(false);
+const markingAll = ref(false);
 const root = ref(null);
+const seenSignature = ref("");
 
-function toggle() {
+const currentSignature = computed(() => {
+  if (!unread.total) return "";
+  return (unread.items || [])
+    .map((item) => `${item.task_id}:${item.total || 0}`)
+    .sort()
+    .join("|");
+});
+
+const badgeCount = computed(() => {
+  if (!unread.total) return 0;
+  if (open.value) return 0;
+  if (seenSignature.value && seenSignature.value === currentSignature.value) {
+    return 0;
+  }
+  return unread.total;
+});
+
+function storageKey() {
+  const uid = auth.user?.id;
+  return uid ? `simple_crm.bell_seen.${uid}` : "";
+}
+
+function loadSeen() {
+  const key = storageKey();
+  if (!key) {
+    seenSignature.value = "";
+    return;
+  }
+  try {
+    seenSignature.value = localStorage.getItem(key) || "";
+  } catch {
+    seenSignature.value = "";
+  }
+}
+
+function markBellSeen() {
+  const sig = currentSignature.value;
+  seenSignature.value = sig;
+  const key = storageKey();
+  if (!key) return;
+  try {
+    if (sig) localStorage.setItem(key, sig);
+    else localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function toggle() {
   open.value = !open.value;
-  if (open.value) unread.refresh();
+  if (open.value) {
+    markBellSeen();
+    await unread.refresh();
+    markBellSeen();
+  }
+}
+
+async function markAll() {
+  if (markingAll.value) return;
+  markingAll.value = true;
+  try {
+    await unread.markAllRead();
+    markBellSeen();
+  } finally {
+    markingAll.value = false;
+  }
 }
 
 function openTask(taskId) {
@@ -60,6 +136,7 @@ let unsubscribe = null;
 
 onMounted(() => {
   document.addEventListener("click", onDocClick);
+  loadSeen();
   if (auth.isAuthenticated) unread.refresh();
   unsubscribe = onTaskEvent(() => {
     if (auth.isAuthenticated) unread.refresh();
@@ -72,12 +149,28 @@ onUnmounted(() => {
 });
 
 watch(
+  () => auth.user?.id,
+  () => loadSeen()
+);
+
+watch(
   () => auth.isAuthenticated,
   (ok) => {
-    if (ok) unread.refresh();
-    else unread.clear();
+    if (ok) {
+      loadSeen();
+      unread.refresh();
+    } else {
+      seenSignature.value = "";
+      unread.clear();
+    }
   }
 );
+
+watch(currentSignature, (sig) => {
+  if (!sig && seenSignature.value) {
+    markBellSeen();
+  }
+});
 </script>
 
 <style scoped>
@@ -140,11 +233,36 @@ watch(
 }
 
 .dropdown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   font-weight: 700;
   text-transform: uppercase;
   color: var(--text-muted);
   padding: 6px 8px 10px;
+}
+
+.mark-all-btn {
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: none;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.mark-all-btn:hover:not(:disabled) {
+  background: var(--bg);
+}
+
+.mark-all-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .dropdown-item {

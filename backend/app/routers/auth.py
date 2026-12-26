@@ -23,6 +23,11 @@ def login(payload: schemas.LoginIn, db: Session = Depends(get_db)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Неверный логин или пароль",
         )
+    if not user.active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Учётная запись деактивирована",
+        )
     token = create_access_token({"sub": str(user.id)})
     return schemas.Token(access_token=token, user=_user_out(db, user))
 

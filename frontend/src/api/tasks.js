@@ -83,3 +83,7 @@ export function listAssignableUsers() {
 export function listObservableUsers() {
   return client.get("/users/observable").then((r) => r.data);
 }
+
+export function suggestTasks(taskId) {
+  return client.post(`/tasks/${taskId}/suggest-tasks`).then((r) => r.data);
+}

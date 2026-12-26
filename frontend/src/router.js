@@ -6,6 +6,9 @@ import Profile from "./views/Profile.vue";
 import Calendar from "./views/Calendar.vue";
 import Admin from "./views/Admin.vue";
 import Clients from "./views/Clients.vue";
+import Orders from "./views/Orders.vue";
+import Channels from "./views/Channels.vue";
+import Integrations from "./views/Integrations.vue";
 
 const routes = [
   { path: "/login", name: "login", component: Login, meta: { title: "Вход" } },
@@ -32,6 +35,24 @@ const routes = [
     name: "clients",
     component: Clients,
     meta: { requiresAuth: true, title: "Клиенты" },
+  },
+  {
+    path: "/orders",
+    name: "orders",
+    component: Orders,
+    meta: { requiresAuth: true, title: "Заявки" },
+  },
+  {
+    path: "/channels",
+    name: "channels",
+    component: Channels,
+    meta: { requiresAuth: true, title: "Диалоги" },
+  },
+  {
+    path: "/integrations",
+    name: "integrations",
+    component: Integrations,
+    meta: { requiresAuth: true, requiresAdmin: true, title: "Интеграции" },
   },
   {
     path: "/admin",

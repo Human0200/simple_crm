@@ -65,7 +65,10 @@ def _get_user_from_token(token: str, db: Session):
             return None
     except JWTError:
         return None
-    return db.query(models.User).filter(models.User.id == int(user_id)).first()
+    user = db.query(models.User).filter(models.User.id == int(user_id)).first()
+    if user is None or not user.active:
+        return None
+    return user
 
 
 @router.websocket("/ws")

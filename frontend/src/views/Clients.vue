@@ -12,7 +12,7 @@
           v-model="search"
           type="search"
           class="search"
-          placeholder="Поиск по имени, компании, email..."
+          placeholder="Поиск по имени, компании, email, ИНН, мессенджерам..."
         />
         <div
           v-for="c in filtered"
@@ -50,6 +50,19 @@
         <div class="info-grid">
           <div><span class="label">Email</span>{{ detail.email || "—" }}</div>
           <div><span class="label">Телефон</span>{{ detail.phone || "—" }}</div>
+          <div v-for="field in extraDetailFields" :key="field.key">
+            <span class="label">{{ field.label }}</span>
+            <a
+              v-if="field.safeUrl"
+              :href="field.safeUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="info-link"
+            >
+              {{ field.value }}
+            </a>
+            <span v-else>{{ field.value }}</span>
+          </div>
           <div class="full">
             <span class="label">Заметки</span>
             <div class="notes">{{ detail.notes || "—" }}</div>
@@ -114,12 +127,36 @@
     </div>
 
     <div v-if="showForm" class="overlay" @click.self="closeForm">
-      <form class="modal" @submit.prevent="saveClient">
+      <form class="modal modal-client" @submit.prevent="saveClient">
         <h2>{{ editingId ? "Редактировать клиента" : "Новый клиент" }}</h2>
-        <label>Имя / название<input v-model="form.name" required /></label>
-        <label>Компания<input v-model="form.company" /></label>
-        <label>Email<input v-model="form.email" type="email" /></label>
-        <label>Телефон<input v-model="form.phone" /></label>
+        <div class="form-section-title">Основные данные</div>
+        <div class="form-grid">
+          <label>Имя / название<input v-model="form.name" required /></label>
+          <label>Компания<input v-model="form.company" /></label>
+          <label>Email<input v-model="form.email" type="email" /></label>
+          <label>Телефон<input v-model="form.phone" /></label>
+        </div>
+
+        <div class="form-section-title">Профиль компании</div>
+        <div class="form-grid">
+          <label>ИНН<input v-model="form.inn" placeholder="7707083893" /></label>
+          <label>Сайт<input v-model="form.website" placeholder="https://example.ru" /></label>
+          <label>Отрасль<input v-model="form.industry" placeholder="Например: IT / Ритейл" /></label>
+          <label>Специализация<input v-model="form.specialization" placeholder="Например: B2B SaaS" /></label>
+        </div>
+
+        <div class="form-section-title">Мессенджеры и каналы</div>
+        <div class="form-grid">
+          <label>Telegram<input v-model="form.telegram" placeholder="@username или ID" /></label>
+          <label>Ссылка Telegram<input v-model="form.telegram_url" placeholder="https://t.me/username" /></label>
+          <label>MAX ID<input v-model="form.max_id" placeholder="ID чата / пользователя" /></label>
+          <label>Ссылка MAX<input v-model="form.max_url" placeholder="https://..." /></label>
+          <label>VK ID<input v-model="form.vk_id" placeholder="ID ВКонтакте" /></label>
+          <label>VK<input v-model="form.vk" placeholder="https://vk.com/..." /></label>
+          <label>WhatsApp<input v-model="form.whatsapp" placeholder="+7..." /></label>
+          <label>Kwork<input v-model="form.kwork" placeholder="Логин на Kwork" /></label>
+        </div>
+
         <label>Заметки<textarea v-model="form.notes" rows="3" /></label>
         <p v-if="formError" class="error-text">{{ formError }}</p>
         <div class="actions">
@@ -155,11 +192,70 @@ const clientMails = ref([]);
 const mailLoading = ref(false);
 const showForm = ref(false);
 const editingId = ref(null);
-const form = reactive({ name: "", company: "", email: "", phone: "", notes: "" });
+const form = reactive({
+  name: "",
+  company: "",
+  email: "",
+  phone: "",
+  notes: "",
+  inn: "",
+  website: "",
+  industry: "",
+  specialization: "",
+  telegram: "",
+  telegram_url: "",
+  max_id: "",
+  max_url: "",
+  vk_id: "",
+  vk: "",
+  whatsapp: "",
+  kwork: "",
+});
 const formLoading = ref(false);
 const formError = ref("");
 const noteText = ref("");
 const noteLoading = ref(false);
+
+const EXTRA_FIELD_DEFS = [
+  { key: "inn", label: "ИНН", isUrl: false },
+  { key: "website", label: "Сайт", isUrl: true },
+  { key: "industry", label: "Отрасль", isUrl: false },
+  { key: "specialization", label: "Специализация", isUrl: false },
+  { key: "telegram", label: "Telegram", isUrl: false },
+  { key: "telegram_url", label: "Ссылка Telegram", isUrl: true },
+  { key: "max_id", label: "MAX ID", isUrl: false },
+  { key: "max_url", label: "Ссылка MAX", isUrl: true },
+  { key: "vk_id", label: "VK ID", isUrl: false },
+  { key: "vk", label: "VK", isUrl: true },
+  { key: "whatsapp", label: "WhatsApp", isUrl: false },
+  { key: "kwork", label: "Kwork", isUrl: false },
+];
+
+function safeHttpUrl(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+const extraDetailFields = computed(() => {
+  if (!detail.value) return [];
+  return EXTRA_FIELD_DEFS.map((def) => {
+    const raw = (detail.value[def.key] || "").trim();
+    if (!raw) return null;
+    return {
+      key: def.key,
+      label: def.label,
+      value: raw,
+      safeUrl: def.isUrl ? safeHttpUrl(raw) : null,
+    };
+  }).filter(Boolean);
+});
 
 const EVENT_LABELS = {
   created: "создание",
@@ -176,7 +272,21 @@ const filtered = computed(() => {
   const q = search.value.trim().toLowerCase();
   if (!q) return clients.value;
   return clients.value.filter((c) =>
-    [c.name, c.company, c.email, c.phone].join(" ").toLowerCase().includes(q)
+    [
+      c.name,
+      c.company,
+      c.email,
+      c.phone,
+      c.telegram,
+      c.max_id,
+      c.vk_id,
+      c.kwork,
+      c.inn,
+      c.website,
+    ]
+      .join(" ")
+      .toLowerCase()
+      .includes(q)
   );
 });
 
@@ -220,6 +330,18 @@ function closeForm() {
   form.email = "";
   form.phone = "";
   form.notes = "";
+  form.inn = "";
+  form.website = "";
+  form.industry = "";
+  form.specialization = "";
+  form.telegram = "";
+  form.telegram_url = "";
+  form.max_id = "";
+  form.max_url = "";
+  form.vk_id = "";
+  form.vk = "";
+  form.whatsapp = "";
+  form.kwork = "";
 }
 
 function startEdit() {
@@ -230,6 +352,18 @@ function startEdit() {
   form.email = detail.value.email || "";
   form.phone = detail.value.phone || "";
   form.notes = detail.value.notes || "";
+  form.inn = detail.value.inn || "";
+  form.website = detail.value.website || "";
+  form.industry = detail.value.industry || "";
+  form.specialization = detail.value.specialization || "";
+  form.telegram = detail.value.telegram || "";
+  form.telegram_url = detail.value.telegram_url || "";
+  form.max_id = detail.value.max_id || "";
+  form.max_url = detail.value.max_url || "";
+  form.vk_id = detail.value.vk_id || "";
+  form.vk = detail.value.vk || "";
+  form.whatsapp = detail.value.whatsapp || "";
+  form.kwork = detail.value.kwork || "";
   showForm.value = true;
 }
 
@@ -387,6 +521,16 @@ h3 {
   grid-column: 1 / -1;
 }
 
+.info-link {
+  color: var(--primary);
+  text-decoration: none;
+  word-break: break-all;
+}
+
+.info-link:hover {
+  text-decoration: underline;
+}
+
 .label {
   display: block;
   font-size: 11px;
@@ -538,9 +682,44 @@ h3 {
   border-radius: 10px;
   padding: 24px;
   width: 420px;
+  max-width: 100%;
+  max-height: 90vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.modal-client {
+  width: 580px;
+}
+
+.form-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.form-section-title:first-of-type {
+  border-top: none;
+  padding-top: 0;
+  margin-top: 0;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+@media (max-width: 600px) {
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .modal label {

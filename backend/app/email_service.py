@@ -5,17 +5,182 @@ import imaplib
 import json
 import re
 import smtplib
+import ssl
 import uuid
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
+from string import Formatter
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
 from . import models
 from .timeline import add_event, add_client_event
+
+MAIL_TEMPLATE_FIELDS: frozenset[str] = frozenset(
+    {
+        "client_name",
+        "client_company",
+        "company_name",
+        "client_id",
+        "client_email",
+        "client_phone",
+        "notes",
+        "source_title",
+        "source_id",
+        "source_stage",
+        "funnel_name",
+        "task_title",
+        "task_id",
+        "task_description",
+        "amount",
+        "task_result",
+        "order_title",
+        "order_id",
+        "order_url",
+        "user_name",
+        "date",
+    }
+)
+
+
+def validate_safe_template(
+    template: str,
+    allowed_fields: frozenset[str] = MAIL_TEMPLATE_FIELDS,
+    *,
+    single_line: bool = False,
+) -> str:
+    text = template or ""
+    if single_line and ("\r" in text or "\n" in text):
+        raise ValueError("Тема письма должна занимать одну строку")
+    for _, field_name, format_spec, conversion in Formatter().parse(text):
+        if field_name is not None:
+            if field_name not in allowed_fields or format_spec or conversion:
+                raise ValueError(
+                    "Недопустимый плейсхолдер: {"
+                    + field_name
+                    + "}. Разрешены: "
+                    + ", ".join("{" + k + "}" for k in sorted(allowed_fields))
+                )
+    return text
+
+
+def render_safe_template(
+    template: str,
+    values: dict[str, object],
+    allowed_fields: frozenset[str] = MAIL_TEMPLATE_FIELDS,
+    *,
+    single_line: bool = False,
+) -> str:
+    text = validate_safe_template(
+        template, allowed_fields=allowed_fields, single_line=single_line
+    )
+    parts: list[str] = []
+    for literal_text, field_name, _spec, _conv in Formatter().parse(text):
+        parts.append(literal_text)
+        if field_name is not None:
+            val = values.get(field_name, "")
+            parts.append("" if val is None else str(val))
+    rendered = "".join(parts)
+    if single_line and ("\r" in rendered or "\n" in rendered):
+        raise ValueError("Подстановка добавила перенос строки в тему письма")
+    return rendered
+
+
+def render_mail_template(
+    template: models.MessageTemplate,
+    *,
+    values: dict[str, object],
+) -> dict[str, str]:
+    """Safely render MessageTemplate subject & body using string.Formatter."""
+    subject = render_safe_template(
+        template.subject_template or "",
+        values,
+        allowed_fields=MAIL_TEMPLATE_FIELDS,
+        single_line=True,
+    )
+    body = render_safe_template(
+        template.body_template or "",
+        values,
+        allowed_fields=MAIL_TEMPLATE_FIELDS,
+        single_line=False,
+    )
+    if len(subject) > 1000 or len(body) > 100000:
+        raise ValueError("Подстановка превысила допустимый размер письма")
+    return {"subject": subject, "body": body}
+
+
+def _probe_error(exc: BaseException) -> str:
+    text = str(exc).strip() or exc.__class__.__name__
+    return text.replace("\n", " ")[:200]
+
+
+def _probe_smtp(settings: models.EmailSettings) -> dict:
+    if not (settings.smtp_host or "").strip():
+        return {"configured": False, "ok": None, "detail": "SMTP не настроен"}
+    try:
+        port = int(settings.smtp_port or 587)
+        if settings.use_ssl:
+            with smtplib.SMTP_SSL(settings.smtp_host, port, timeout=15) as smtp:
+                if settings.smtp_user:
+                    smtp.login(settings.smtp_user, settings.smtp_password or "")
+                smtp.noop()
+        else:
+            with smtplib.SMTP(settings.smtp_host, port, timeout=15) as smtp:
+                smtp.ehlo()
+                if settings.use_tls:
+                    smtp.starttls(context=ssl.create_default_context())
+                    smtp.ehlo()
+                if settings.smtp_user:
+                    smtp.login(settings.smtp_user, settings.smtp_password or "")
+                smtp.noop()
+        return {"configured": True, "ok": True, "detail": "SMTP подключён"}
+    except (OSError, smtplib.SMTPException) as exc:
+        return {"configured": True, "ok": False, "detail": _probe_error(exc)}
+
+
+def _probe_imap(settings: models.EmailSettings) -> dict:
+    if not (settings.imap_host or "").strip():
+        return {"configured": False, "ok": None, "detail": "IMAP не настроен"}
+    try:
+        user = settings.imap_user or settings.smtp_user or settings.from_email or ""
+        password = settings.imap_password or settings.smtp_password or ""
+        folder = (settings.imap_folder or "INBOX").strip() or "INBOX"
+        port = int(settings.imap_port or (993 if settings.imap_use_ssl else 143))
+        if settings.imap_use_ssl:
+            with imaplib.IMAP4_SSL(settings.imap_host, port, timeout=15) as server:
+                server.login(user, password)
+                st, _ = server.select(folder, readonly=True)
+                if st != "OK":
+                    return {
+                        "configured": True,
+                        "ok": False,
+                        "detail": f"Не удалось открыть папку {folder}",
+                    }
+        else:
+            with imaplib.IMAP4(settings.imap_host, port, timeout=15) as server:
+                server.login(user, password)
+                st, _ = server.select(folder, readonly=True)
+                if st != "OK":
+                    return {
+                        "configured": True,
+                        "ok": False,
+                        "detail": f"Не удалось открыть папку {folder}",
+                    }
+        return {"configured": True, "ok": True, "detail": "IMAP подключён"}
+    except (OSError, imaplib.IMAP4.error) as exc:
+        return {"configured": True, "ok": False, "detail": _probe_error(exc)}
+
+
+def test_mail_connection(settings: models.EmailSettings) -> dict:
+    """Non-sending probe of SMTP (noop) and IMAP (select readonly)."""
+    smtp = _probe_smtp(settings)
+    imap = _probe_imap(settings)
+    checked = [part for part in (smtp, imap) if part["configured"]]
+    ok = bool(checked) and all(part["ok"] for part in checked)
+    return {"ok": ok, "smtp": smtp, "imap": imap}
 
 
 def get_settings(db: Session) -> Optional[models.EmailSettings]:
@@ -166,20 +331,29 @@ def _parent_outbound(db: Session, in_reply_to: str) -> Optional[models.MailMessa
     )
 
 
-def store_outbound(
+def store_outbound_mail(
     db: Session,
     *,
-    task: models.Task,
-    actor_id: int,
     to_emails: list[str],
-    cc_emails: list[str],
     subject: str,
     body: str,
     message_id: str,
+    cc_emails: Optional[list[str]] = None,
+    actor_id: Optional[int] = None,
+    task: Optional[models.Task] = None,
+    client_id: Optional[int] = None,
 ) -> models.MailMessage:
+    resolved_client_id = client_id
+    if resolved_client_id is None and task is not None:
+        resolved_client_id = task.client_id
+    if resolved_client_id is None and to_emails:
+        matched_client = _find_client_by_email(db, to_emails[0])
+        if matched_client is not None:
+            resolved_client_id = matched_client.id
+
     mail = models.MailMessage(
-        client_id=task.client_id,
-        task_id=task.id,
+        client_id=resolved_client_id,
+        task_id=task.id if task is not None else None,
         direction=models.MailDirection.OUTBOUND,
         subject=subject,
         body=body,
@@ -197,38 +371,64 @@ def store_outbound(
     db.flush()
 
     recipients = ", ".join(to_emails)
-    add_event(
-        db,
-        task.id,
-        models.TimelineEventType.EMAIL_SENT,
-        f"Письмо: {subject}",
-        actor_id=actor_id,
-        detail=f"Кому: {recipients}\n\n{body[:500]}",
-        meta={
-            "to": to_emails,
-            "cc": cc_emails,
-            "subject": subject,
-            "mail_id": mail.id,
-            "message_id": mail.message_id,
-        },
-        mirror_to_client=False,
-    )
-    if task.client_id:
+    if task is not None:
+        add_event(
+            db,
+            task.id,
+            models.TimelineEventType.EMAIL_SENT,
+            f"Письмо: {subject}",
+            actor_id=actor_id,
+            detail=f"Кому: {recipients}\n\n{body[:500]}",
+            meta={
+                "to": to_emails,
+                "cc": cc_emails or [],
+                "subject": subject,
+                "mail_id": mail.id,
+                "message_id": mail.message_id,
+            },
+            mirror_to_client=False,
+        )
+    if resolved_client_id is not None:
+        prefix = f"Задача #{task.id} · " if task is not None else ""
         add_client_event(
             db,
-            task.client_id,
+            resolved_client_id,
             models.ClientEventType.EMAIL_SENT,
             f"Письмо: {subject}",
             actor_id=actor_id,
-            detail=f"Задача #{task.id} · Кому: {recipients}\n\n{body[:500]}",
+            detail=f"{prefix}Кому: {recipients}\n\n{body[:500]}",
             meta={
-                "task_id": task.id,
+                "task_id": task.id if task is not None else None,
                 "mail_id": mail.id,
                 "message_id": mail.message_id,
                 "to": to_emails,
             },
         )
     return mail
+
+
+def store_outbound(
+    db: Session,
+    *,
+    task: models.Task,
+    actor_id: int,
+    to_emails: list[str],
+    cc_emails: list[str],
+    subject: str,
+    body: str,
+    message_id: str,
+) -> models.MailMessage:
+    return store_outbound_mail(
+        db,
+        to_emails=to_emails,
+        cc_emails=cc_emails,
+        subject=subject,
+        body=body,
+        message_id=message_id,
+        actor_id=actor_id,
+        task=task,
+        client_id=task.client_id,
+    )
 
 
 def _store_inbound(
@@ -320,9 +520,9 @@ def _store_inbound(
             meta=meta,
         )
 
-    # автоматизация: «новое письмо от клиента»
+    # автоматизация: «новое письмо от клиента» (legacy AutomationRule + WorkflowRule)
     try:
-        from .automation import run_client_email_rules
+        from .automation import run_client_email_rules, emit
 
         linked_task = None
         if task_id:
@@ -335,6 +535,26 @@ def _store_inbound(
                 client=client,
                 source_mail=mail,
                 source_task=linked_task,
+            )
+
+        mail_payload = {
+            "mail_id": mail.id,
+            "subject": subject,
+            "from_addr": from_addr,
+            "from_email": from_addr,
+            "body": (body or "")[:2000],
+            "client_id": client.id if client else None,
+            "client_name": client.name if client else "",
+            "task_id": task_id,
+            "title": subject,
+            "event_key": f"mail:{mail.id}",
+        }
+        emit(db, "mail_received", mail_payload)
+        if client is not None or task_id:
+            emit(
+                db,
+                "message_received",
+                {**mail_payload, "event_key": f"mail_msg:{mail.id}"},
             )
     except Exception:
         pass

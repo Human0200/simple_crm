@@ -6,9 +6,48 @@ from .. import email_service
 from ..auth import get_current_user
 from ..database import get_db
 from ..permissions import can_see_client, filter_visible_clients, user_team_ids
+from ..task_ops import purge_client
 from ..timeline import add_client_event, client_last_activity_at
 
 router = APIRouter(prefix="/api/clients", tags=["clients"])
+
+_CLIENT_EXTRA_STR_FIELDS = (
+    "website",
+    "telegram",
+    "max_id",
+    "vk_id",
+    "whatsapp",
+    "kwork",
+    "industry",
+    "specialization",
+    "vk",
+    "telegram_url",
+    "max_url",
+)
+
+
+_CLIENT_MESSENGER_FIELDS = ("telegram", "max_id", "vk_id", "vk", "kwork")
+
+
+def _has_messenger_handles(client: models.Client) -> bool:
+    return any((getattr(client, f, "") or "").strip() for f in _CLIENT_MESSENGER_FIELDS)
+
+
+def _safe_ensure_dialogs(db: Session, client: models.Client) -> None:
+    if not _has_messenger_handles(client):
+        return
+    try:
+        from ..conversation_links import ensure_customer_dialogs
+
+        ensure_customer_dialogs(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+def _normalize_inn(value: str | None) -> str | None:
+    cleaned = (value or "").strip()
+    return cleaned or None
 
 
 def _client_query(db: Session):
@@ -28,6 +67,18 @@ def _to_out(db: Session, client: models.Client) -> schemas.ClientOut:
         email=client.email or "",
         phone=client.phone or "",
         notes=client.notes or "",
+        inn=client.inn,
+        website=client.website or "",
+        telegram=client.telegram or "",
+        max_id=client.max_id or "",
+        vk_id=client.vk_id or "",
+        whatsapp=client.whatsapp or "",
+        kwork=client.kwork or "",
+        industry=client.industry or "",
+        specialization=client.specialization or "",
+        vk=client.vk or "",
+        telegram_url=client.telegram_url or "",
+        max_url=client.max_url or "",
         created_at=client.created_at,
         updated_at=client.updated_at,
         last_activity_at=client_last_activity_at(db, client),
@@ -73,7 +124,12 @@ def create_client(
         email=(payload.email or "").strip(),
         phone=(payload.phone or "").strip(),
         notes=(payload.notes or "").strip(),
+        inn=_normalize_inn(payload.inn),
         owner_team_id=owner_team_id,
+        **{
+            field: (getattr(payload, field) or "").strip()
+            for field in _CLIENT_EXTRA_STR_FIELDS
+        },
     )
     db.add(client)
     db.flush()
@@ -86,6 +142,7 @@ def create_client(
         detail=name,
     )
     db.commit()
+    _safe_ensure_dialogs(db, client)
     return _to_detail(db, _client_query(db).filter(models.Client.id == client.id).one())
 
 
@@ -123,6 +180,11 @@ def update_client(
     client.email = (payload.email or "").strip()
     client.phone = (payload.phone or "").strip()
     client.notes = (payload.notes or "").strip()
+    if "inn" in payload.model_fields_set:
+        client.inn = _normalize_inn(payload.inn)
+    for field in _CLIENT_EXTRA_STR_FIELDS:
+        if field in payload.model_fields_set:
+            setattr(client, field, (getattr(payload, field) or "").strip())
     add_client_event(
         db,
         client.id,
@@ -132,6 +194,7 @@ def update_client(
         detail=name,
     )
     db.commit()
+    _safe_ensure_dialogs(db, client)
     return _to_detail(db, _client_query(db).filter(models.Client.id == client_id).one())
 
 
@@ -146,18 +209,7 @@ def delete_client(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
     if not can_see_client(db, current_user, client):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Нет доступа к клиенту")
-    linked = (
-        db.query(models.Task).filter(models.Task.client_id == client_id).count()
-    )
-    if linked:
-        # отвязываем задачи, клиента удаляем
-        db.query(models.Task).filter(models.Task.client_id == client_id).update(
-            {models.Task.client_id: None}
-        )
-    db.query(models.AutomationFire).filter(
-        models.AutomationFire.client_id == client_id
-    ).delete()
-    db.delete(client)
+    purge_client(db, client)
     db.commit()
 
 
@@ -211,4 +263,5 @@ def add_client_note(
         detail=text,
     )
     db.commit()
+    _safe_ensure_dialogs(db, client)
     return _to_detail(db, _client_query(db).filter(models.Client.id == client_id).one())
